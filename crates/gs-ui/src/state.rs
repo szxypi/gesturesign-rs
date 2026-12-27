@@ -2,9 +2,9 @@
 
 use crate::theme::GsTheme;
 use gs_core::{
-    Action, AppConfig, AppTargetKind, ApplicationManager, CommandSpec, Gesture, GestureManager,
-    IntentFrame, IntentLabel, IntentModel, IntentPoint, IntentSample, Point2, PointPattern,
-    RadialMenuStore,
+    Action, AppConfig, AppRule, AppTargetKind, ApplicationManager, CommandSpec, Gesture,
+    GestureManager, IntentFrame, IntentLabel, IntentModel, IntentPoint, IntentSample, MatchUsing,
+    Point2, PointPattern, RadialMenuStore,
 };
 use gs_daemon::DaemonState;
 use gs_i18n::{LocaleInfo, Translator};
@@ -130,8 +130,12 @@ pub struct UiState {
     pub status_banner: Option<String>,
     /// Hovered wedge index in PieMenu preview.
     pub hovered_pie_wedge: Option<usize>,
-    /// Active text input focus target (`Search`, `DraftName`, `BatchIgnored`).
+    /// Active text input focus target (`Search`, `DraftName`, `BatchIgnored`, `AppName`, `AppMatch`, `ActionName`).
     pub active_input: Option<ActiveTextInput>,
+    /// Expanded inline gesture picker / mini drawing canvas inside Action Detail.
+    pub action_gesture_picker_open: bool,
+    /// Filter inside Action Detail gesture picker (`0` = All, `1` = Mouse/Single-stroke, `2` = Multi-finger).
+    pub action_gesture_filter: usize,
     /// Window under cursor captured when the active mouse gesture began.
     pub active_mouse_window: Option<gs_core::WindowContext>,
 }
@@ -145,6 +149,12 @@ pub enum ActiveTextInput {
     DraftName,
     /// Batch process list field on Ignored Applications page.
     BatchIgnored,
+    /// Selected User application display name on Actions page.
+    AppName,
+    /// Selected User application match string on Actions page.
+    AppMatch,
+    /// Selected Action name in Action Detail panel.
+    ActionName,
 }
 
 fn default_mouse_first_gestures() -> GestureManager {
@@ -388,6 +398,8 @@ impl UiState {
             status_banner: None,
             hovered_pie_wedge: None,
             active_input: None,
+            action_gesture_picker_open: false,
+            action_gesture_filter: 1,
             active_mouse_window: None,
         }
     }
@@ -423,8 +435,8 @@ impl UiState {
         let _ = send_ipc_command(&IpcCommand::LoadGestures);
     }
 
-    /// Saves only `Actions.gsa` and syncs application rules to daemon.
-    pub fn sync_apps(&mut self) {
+    /// Saves `Actions.gsa` and updates local daemon + hook runtime without IPC broadcast.
+    pub fn save_apps_local(&mut self) {
         self.data_dir = AppConfig::resolve_data_dir(self.config.data_location);
         if let Ok(act_json) = self.apps.to_json_string() {
             let _ = std::fs::create_dir_all(&self.data_dir);
@@ -432,7 +444,89 @@ impl UiState {
         }
         self.daemon.apps = self.apps.clone();
         set_mouse_hook_runtime(&self.config, &self.apps);
+    }
+
+    /// Saves only `Actions.gsa` and syncs application rules to daemon.
+    pub fn sync_apps(&mut self) {
+        self.save_apps_local();
         let _ = send_ipc_command(&IpcCommand::LoadApplications);
+    }
+
+    /// Appends a new customizable `User` application profile, selects it, and returns its index.
+    pub fn add_user_app(&mut self) -> usize {
+        let user_count = self
+            .apps
+            .rules
+            .iter()
+            .filter(|r| r.kind == AppTargetKind::User)
+            .count()
+            + 1;
+        let idx = self.apps.rules.len();
+        self.apps.rules.push(AppRule {
+            kind: AppTargetKind::User,
+            name: format!("自定义应用 {user_count}"),
+            group: String::new(),
+            match_using: MatchUsing::Executable,
+            match_string: "notepad.exe".into(),
+            is_regex: false,
+            is_enabled: true,
+            limit_number_of_fingers: 1,
+            block_touch_input_threshold: 0,
+            actions: Vec::new(),
+        });
+        self.selected_app_idx = idx;
+        self.selected_action_idx = 0;
+        self.action_gesture_picker_open = false;
+        self.active_input = Some(ActiveTextInput::AppMatch);
+        self.sync_apps();
+        self.status_banner = Some("已新增应用规则（可直接在上方编辑名称、匹配进程或删除该应用）".into());
+        idx
+    }
+
+    /// Deletes a `User` application rule at `idx`, clamping selection and protecting `Global` rules.
+    pub fn delete_app_rule(&mut self, idx: usize) -> bool {
+        let Some(rule) = self.apps.rules.get(idx) else {
+            return false;
+        };
+        if rule.kind != AppTargetKind::User {
+            self.status_banner = Some("系统全局默认规则不支持删除".into());
+            return false;
+        }
+        let removed_name = self.apps.rules.remove(idx).name;
+        if self.apps.rules.is_empty() {
+            self.selected_app_idx = 0;
+        } else if self.selected_app_idx == idx {
+            self.selected_app_idx = idx.min(self.apps.rules.len() - 1);
+        } else if self.selected_app_idx > idx {
+            self.selected_app_idx -= 1;
+        }
+        self.selected_action_idx = 0;
+        self.action_gesture_picker_open = false;
+        if matches!(
+            self.active_input,
+            Some(ActiveTextInput::AppName | ActiveTextInput::AppMatch | ActiveTextInput::ActionName)
+        ) {
+            self.active_input = None;
+        }
+        self.sync_apps();
+        self.status_banner = Some(format!("已删除应用规则「{removed_name}」"));
+        true
+    }
+
+    /// Binds `gesture_name` to the currently selected action and persists `Actions.gsa`.
+    pub fn bind_selected_action_gesture(&mut self, gesture_name: &str) -> bool {
+        let Some(app) = self.apps.rules.get_mut(self.selected_app_idx) else {
+            return false;
+        };
+        let Some(act) = app.actions.get_mut(self.selected_action_idx) else {
+            return false;
+        };
+        act.gesture_name = gesture_name.to_string();
+        let act_name = act.name.clone();
+        self.action_gesture_picker_open = false;
+        self.sync_apps();
+        self.status_banner = Some(format!("已将动作「{act_name}」绑定到手势「{gesture_name}」"));
+        true
     }
 
     /// Saves only `RadialMenus.json`.
@@ -452,11 +546,11 @@ impl UiState {
         self.status_banner = Some("配置已保存并同步到后台引擎".into());
     }
 
-    /// Saves the current pad drawing as a gesture template.
-    pub fn save_pad_as_gesture(&mut self) {
+    /// Saves the current pad drawing as a gesture template and returns its name.
+    pub fn save_pad_as_gesture(&mut self) -> Option<String> {
         if self.pad_strokes.is_empty() {
             self.status_banner = Some("请先在画板中绘制手势轨迹".into());
-            return;
+            return None;
         }
         let name = if self.draft_name.trim().is_empty() {
             format!("自定义手势_{}", self.gestures.gestures().len() + 1)
@@ -469,9 +563,19 @@ impl UiState {
         };
         self.gestures.upsert_gesture(gesture);
         self.pad_strokes.clear();
+        self.active_pad_stroke.clear();
+        self.pad_preview_match = None;
         self.draft_name.clear();
         self.sync_gestures();
         self.status_banner = Some(format!("已保存手势模板「{name}」"));
+        Some(name)
+    }
+
+    /// Saves the current drawing pad stroke as a gesture template and binds it to the selected action.
+    pub fn save_pad_and_bind_to_selected_action(&mut self) -> Option<String> {
+        let name = self.save_pad_as_gesture()?;
+        self.bind_selected_action_gesture(&name);
+        Some(name)
     }
 
     /// Converts window-relative pointer coordinates to local coordinates inside the active pad.
@@ -758,5 +862,62 @@ mod tests {
             executable: "firefox.exe".into(),
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn add_and_delete_user_app_and_bind_action_gesture() {
+        let mut state = UiState::load();
+        let initial_len = state.apps.rules.len();
+
+        // Protecting Global rule from deletion
+        assert!(!state.delete_app_rule(0));
+        assert_eq!(state.apps.rules.len(), initial_len);
+
+        // Adding a User app selects it and allows editing & deleting
+        let added_idx = state.add_user_app();
+        assert_eq!(added_idx, initial_len);
+        assert_eq!(state.selected_app_idx, added_idx);
+        assert_eq!(state.apps.rules[added_idx].kind, AppTargetKind::User);
+
+        // Add a new action inside the new app, bind an existing template, then bind a newly drawn gesture
+        state.apps.rules[added_idx].actions.push(Action {
+            name: "新建动作".into(),
+            gesture_name: "上滑".into(),
+            condition: String::new(),
+            is_enabled: true,
+            activate_window: None,
+            commands: Vec::new(),
+            continuous_gesture: None,
+            ignored_devices: 0,
+        });
+        state.selected_action_idx = 0;
+
+        assert!(state.bind_selected_action_gesture("G形"));
+        assert_eq!(state.apps.rules[added_idx].actions[0].gesture_name, "G形");
+
+        state.pad_strokes = vec![vec![
+            Point2::new(20, 20),
+            Point2::new(120, 20),
+            Point2::new(120, 120),
+        ]];
+        state.draft_name = "手势_动作测试".into();
+        let saved = state.save_pad_and_bind_to_selected_action();
+        assert_eq!(saved.as_deref(), Some("手势_动作测试"));
+        assert_eq!(
+            state.apps.rules[added_idx].actions[0].gesture_name,
+            "手势_动作测试"
+        );
+        assert!(
+            state
+                .gestures
+                .gestures()
+                .iter()
+                .any(|g| g.name == "手势_动作测试")
+        );
+
+        // Deleting the added User app removes it cleanly & clamps selected_app_idx
+        assert!(state.delete_app_rule(added_idx));
+        assert_eq!(state.apps.rules.len(), initial_len);
+        assert!(state.selected_app_idx < state.apps.rules.len());
     }
 }

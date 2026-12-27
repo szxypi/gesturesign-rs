@@ -154,21 +154,65 @@ impl GestureSignShell {
         let Some(target) = self.state.active_input else {
             return;
         };
-        let buf = match target {
-            ActiveTextInput::Search => &mut self.state.search_query,
-            ActiveTextInput::DraftName => &mut self.state.draft_name,
-            ActiveTextInput::BatchIgnored => &mut self.state.batch_ignored_input,
+        let is_app_text = matches!(
+            target,
+            ActiveTextInput::AppName | ActiveTextInput::AppMatch | ActiveTextInput::ActionName
+        );
+        if is_app_text && matches!(ev.keystroke.key.as_str(), "enter" | "escape") {
+            self.state.active_input = None;
+            self.state.sync_apps();
+            self.state.status_banner = Some("已保存编辑内容".into());
+            cx.notify();
+            return;
+        }
+        let selected_app_idx = self.state.selected_app_idx;
+        let selected_action_idx = self.state.selected_action_idx;
+        let buf: Option<&mut String> = match target {
+            ActiveTextInput::Search => Some(&mut self.state.search_query),
+            ActiveTextInput::DraftName => Some(&mut self.state.draft_name),
+            ActiveTextInput::BatchIgnored => Some(&mut self.state.batch_ignored_input),
+            ActiveTextInput::AppName => self
+                .state
+                .apps
+                .rules
+                .get_mut(selected_app_idx)
+                .map(|r| &mut r.name),
+            ActiveTextInput::AppMatch => self
+                .state
+                .apps
+                .rules
+                .get_mut(selected_app_idx)
+                .map(|r| &mut r.match_string),
+            ActiveTextInput::ActionName => self
+                .state
+                .apps
+                .rules
+                .get_mut(selected_app_idx)
+                .and_then(|r| r.actions.get_mut(selected_action_idx))
+                .map(|a| &mut a.name),
+        };
+        let Some(buf) = buf else {
+            self.state.active_input = None;
+            return;
         };
         if ev.keystroke.key == "backspace" {
             buf.pop();
+            if is_app_text {
+                self.state.save_apps_local();
+            }
             cx.notify();
             return;
         }
         if let Some(ch) = &ev.keystroke.key_char
             && !ev.keystroke.modifiers.control
             && !ev.keystroke.modifiers.alt
+            && ch != "\r"
+            && ch != "\n"
         {
             buf.push_str(ch);
+            if is_app_text {
+                self.state.save_apps_local();
+            }
             cx.notify();
         }
     }
