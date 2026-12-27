@@ -9,8 +9,11 @@ use std::sync::{OnceLock, RwLock};
 
 #[cfg(windows)]
 struct RuntimeHookPolicy {
+    epoch: u64,
     config: MouseHookConfig,
     ignore_fullscreen: bool,
+    need_title: bool,
+    need_class: bool,
     apps: ApplicationManager,
 }
 
@@ -21,8 +24,11 @@ static HOOK_POLICY: OnceLock<RwLock<RuntimeHookPolicy>> = OnceLock::new();
 fn policy_lock() -> &'static RwLock<RuntimeHookPolicy> {
     HOOK_POLICY.get_or_init(|| {
         RwLock::new(RuntimeHookPolicy {
+            epoch: 1,
             config: MouseHookConfig::default(),
             ignore_fullscreen: false,
+            need_title: false,
+            need_class: false,
             apps: ApplicationManager::default(),
         })
     })
@@ -32,15 +38,31 @@ fn policy_lock() -> &'static RwLock<RuntimeHookPolicy> {
 pub fn set_mouse_hook_runtime(config: &AppConfig, apps: &ApplicationManager) {
     #[cfg(windows)]
     {
+        use gs_core::{AppTargetKind, MatchUsing};
         if let Ok(mut guard) = policy_lock().write() {
+            guard.epoch = guard.epoch.wrapping_add(1);
             guard.config = MouseHookConfig {
                 enabled: config.recognition_enabled,
                 trigger_button: config.mouse_gesture_button,
                 drag_threshold_px: config.mouse_drag_threshold,
                 rocker_enabled: config.mouse_rocker_enabled,
                 wheel_enabled: config.mouse_wheel_tab_switch,
+                watchdog_ms: 8000,
             };
             guard.ignore_fullscreen = config.ignore_fullscreen || config.ignore_fullscreen_video;
+            guard.need_title = apps.rules.iter().any(|r| {
+                r.kind == AppTargetKind::Ignored
+                    && r.is_enabled
+                    && matches!(
+                        r.match_using,
+                        MatchUsing::WindowTitle | MatchUsing::TitleAndExecutable
+                    )
+            });
+            guard.need_class = apps.rules.iter().any(|r| {
+                r.kind == AppTargetKind::Ignored
+                    && r.is_enabled
+                    && matches!(r.match_using, MatchUsing::WindowClass)
+            });
             guard.apps = apps.clone();
         }
     }
@@ -105,7 +127,7 @@ pub fn start_input_hooks(tx: Sender<RawInputEvent>) -> Result<(), String> {
     start_input_hooks_notified(tx, || {})
 }
 
-/// Spawns the Win32 hook & message-loop thread feeding `tx` and invoking `on_event` upon arrival.
+/// Spawns the dedicated Win32 hook & message-loop thread feeding `tx` and invoking `on_event` upon arrival.
 pub fn start_input_hooks_notified<F>(tx: Sender<RawInputEvent>, on_event: F) -> Result<(), String>
 where
     F: Fn() + Send + Sync + 'static,
@@ -121,6 +143,12 @@ where
     }
 }
 
+/// Resets any active low-level mouse capture state on the hook thread (`Recover Input`).
+pub fn reset_mouse_hook_state() {
+    #[cfg(windows)]
+    win_impl::post_reset_hook();
+}
+
 /// Signals the background Win32 input hook thread to unhook and exit its message loop.
 pub fn stop_input_hooks() {
     #[cfg(windows)]
@@ -131,7 +159,7 @@ pub fn stop_input_hooks() {
 mod win_impl {
     use super::*;
     use crate::mouse_hook::{HookDecision, HookInput, MouseHookMachine};
-    use crate::window::window_context_at_point;
+    use crate::window::window_context_for_hook;
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicIsize, Ordering};
@@ -139,10 +167,15 @@ mod win_impl {
     use std::time::{SystemTime, UNIX_EPOCH};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_MOUSE, MOD_ALT, MOD_CONTROL, MOUSEEVENTF_MIDDLEDOWN,
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOD_ALT, MOD_CONTROL, MOUSEEVENTF_MIDDLEDOWN,
         MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN,
-        MOUSEEVENTF_XUP, MOUSEINPUT, RegisterHotKey, SendInput, UnregisterHotKey,
+        MOUSEEVENTF_XUP, MOUSEINPUT, RegisterHotKey, SendInput, UnregisterHotKey, VK_CONTROL,
+        VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_XBUTTON1,
+        VK_XBUTTON2,
     };
     use windows::Win32::UI::Input::{
         RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, GetRawInputData,
@@ -150,11 +183,12 @@ mod win_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetMessageW, HHOOK, HWND_MESSAGE, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostMessageW,
-        PostQuitMessage, RegisterClassW, SetCursorPos, SetWindowsHookExW, TranslateMessage,
-        UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_INPUT,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+        GetMessageW, GetSystemMetrics, HHOOK, HWND_MESSAGE, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
+        PostMessageW, PostQuitMessage, RegisterClassW, SM_SWAPBUTTON, SetCursorPos,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_CLOSE,
+        WM_DESTROY, WM_HOTKEY, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+        WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
+        WM_XBUTTONUP, WNDCLASSW,
     };
     use windows::core::PCWSTR;
 
@@ -162,6 +196,19 @@ mod win_impl {
     const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
     const HID_USAGE_PAGE_DIGITIZER: u16 = 0x0D;
     const WM_REPLAY_CLICK: u32 = WM_APP + 101;
+    const WM_RESET_HOOK: u32 = WM_APP + 102;
+    const GS_SYNTHETIC_EXTRA_INFO: usize = 0x4753_5253;
+    const MI_WP_SIGNATURE_MASK: usize = 0xFFFF_FF00;
+    const MI_WP_SIGNATURE_VAL: usize = 0xFF51_5700;
+    const IGNORE_CACHE_TTL_MS: i64 = 250;
+
+    #[derive(Clone, Copy, Default)]
+    struct IgnoreCacheEntry {
+        epoch: u64,
+        hwnd: isize,
+        checked_ms: i64,
+        ignored: bool,
+    }
 
     static HOOK_TX: OnceLock<Mutex<Sender<RawInputEvent>>> = OnceLock::new();
     static HOOK_WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
@@ -171,6 +218,14 @@ mod win_impl {
 
     thread_local! {
         static HOOK_MACHINE: RefCell<MouseHookMachine> = const { RefCell::new(MouseHookMachine::new()) };
+        static IGNORE_CACHE: RefCell<IgnoreCacheEntry> = const {
+            RefCell::new(IgnoreCacheEntry {
+                epoch: 0,
+                hwnd: 0,
+                checked_ms: 0,
+                ignored: false,
+            })
+        };
     }
 
     fn now_ms() -> i64 {
@@ -196,6 +251,20 @@ mod win_impl {
         Ok(())
     }
 
+    pub fn post_reset_hook() {
+        let hwnd_raw = HOOK_HWND.load(Ordering::Acquire);
+        if hwnd_raw != 0 {
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_RESET_HOOK,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
+    }
+
     fn emit_event(ev: RawInputEvent) {
         if let Some(lock) = HOOK_TX.get()
             && let Ok(tx) = lock.lock()
@@ -206,7 +275,48 @@ mod win_impl {
         }
     }
 
-    fn snapshot_config_and_ignored(pt: Point2, check_window: bool) -> (MouseHookConfig, bool) {
+    fn is_vk_down(vk: u16) -> bool {
+        (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0
+    }
+
+    fn effective_mouse_vk(btn: MouseButton) -> u16 {
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        match btn {
+            MouseButton::Left => {
+                if swapped { VK_RBUTTON.0 } else { VK_LBUTTON.0 }
+            }
+            MouseButton::Right => {
+                if swapped { VK_LBUTTON.0 } else { VK_RBUTTON.0 }
+            }
+            MouseButton::Middle => VK_MBUTTON.0,
+            MouseButton::XButton1 => VK_XBUTTON1.0,
+            MouseButton::XButton2 => VK_XBUTTON2.0,
+            MouseButton::None => 0,
+        }
+    }
+
+    fn is_chord_active(trigger: MouseButton) -> bool {
+        if is_vk_down(VK_CONTROL.0)
+            || is_vk_down(VK_MENU.0)
+            || is_vk_down(VK_SHIFT.0)
+            || is_vk_down(VK_LWIN.0)
+            || is_vk_down(VK_RWIN.0)
+        {
+            return true;
+        }
+        trigger != MouseButton::Left && is_vk_down(effective_mouse_vk(MouseButton::Left))
+    }
+
+    fn is_trigger_physically_down(trigger: MouseButton) -> bool {
+        let vk = effective_mouse_vk(trigger);
+        vk != 0 && is_vk_down(vk)
+    }
+
+    fn snapshot_config_and_ignored(
+        pt: Point2,
+        now: i64,
+        check_window: bool,
+    ) -> (MouseHookConfig, bool) {
         let Ok(guard) = policy_lock().read() else {
             return (MouseHookConfig::default(), false);
         };
@@ -214,9 +324,37 @@ mod win_impl {
         if !check_window || !cfg.enabled {
             return (cfg, false);
         }
-        let win = window_context_at_point(pt.x, pt.y);
+        let (hwnd_raw, win) = window_context_for_hook(
+            pt.x,
+            pt.y,
+            guard.need_title,
+            guard.need_class,
+        );
+        if hwnd_raw != 0 {
+            let cached = IGNORE_CACHE.with(|cell| {
+                let entry = *cell.borrow();
+                (entry.epoch == guard.epoch
+                    && entry.hwnd == hwnd_raw
+                    && now.saturating_sub(entry.checked_ms) <= IGNORE_CACHE_TTL_MS)
+                    .then_some(entry.ignored)
+            });
+            if let Some(ign) = cached {
+                return (cfg, ign);
+            }
+        }
+
         let ignored = (guard.ignore_fullscreen && win.is_fullscreen)
             || guard.apps.is_window_ignored(&win);
+        if hwnd_raw != 0 {
+            IGNORE_CACHE.with(|cell| {
+                *cell.borrow_mut() = IgnoreCacheEntry {
+                    epoch: guard.epoch,
+                    hwnd: hwnd_raw,
+                    checked_ms: now,
+                    ignored,
+                };
+            });
+        }
         (cfg, ignored)
     }
 
@@ -264,7 +402,7 @@ mod win_impl {
                         mouseData: data,
                         dwFlags: flags,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: GS_SYNTHETIC_EXTRA_INFO,
                     },
                 },
             };
@@ -274,6 +412,7 @@ mod win_impl {
     }
 
     unsafe fn run_message_loop() {
+        let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let hmod = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let class_name: Vec<u16> = "GestureSignRsInputSink\0".encode_utf16().collect();
         let wc = WNDCLASSW {
@@ -387,6 +526,10 @@ mod win_impl {
                 flush_replay_clicks();
                 LRESULT(0)
             }
+            WM_RESET_HOOK => {
+                HOOK_MACHINE.with(|cell| cell.borrow_mut().reset());
+                LRESULT(0)
+            }
             WM_HOTKEY => {
                 emit_event(RawInputEvent::GlobalHotkey { id: wparam.0 as i32 });
                 LRESULT(0)
@@ -428,27 +571,55 @@ mod win_impl {
         wparam: u32,
         info: &MSLLHOOKSTRUCT,
         trigger: MouseButton,
+        now: i64,
     ) -> Option<HookInput> {
         let pt = Point2::new(info.pt.x, info.pt.y);
         match wparam {
-            WM_MOUSEMOVE => Some(HookInput::Move(pt)),
-            WM_LBUTTONDOWN => Some(HookInput::LeftDown(pt)),
+            WM_MOUSEMOVE => Some(HookInput::Move {
+                point: pt,
+                now_ms: now,
+                trigger_physically_down: is_trigger_physically_down(trigger),
+            }),
+            WM_LBUTTONDOWN => Some(HookInput::LeftDown {
+                point: pt,
+                now_ms: now,
+                trigger_physically_down: is_trigger_physically_down(trigger),
+            }),
             WM_LBUTTONUP => Some(HookInput::LeftUp(pt)),
             WM_MOUSEWHEEL => {
                 let delta = ((info.mouseData >> 16) as u16) as i16 as i32;
-                Some(HookInput::Wheel { delta, point: pt })
+                Some(HookInput::Wheel {
+                    delta,
+                    point: pt,
+                    now_ms: now,
+                    trigger_physically_down: is_trigger_physically_down(trigger),
+                })
             }
-            WM_RBUTTONDOWN if trigger == MouseButton::Right => Some(HookInput::TriggerDown(pt)),
-            WM_RBUTTONUP if trigger == MouseButton::Right => Some(HookInput::TriggerUp(pt)),
-            WM_MBUTTONDOWN if trigger == MouseButton::Middle => Some(HookInput::TriggerDown(pt)),
-            WM_MBUTTONUP if trigger == MouseButton::Middle => Some(HookInput::TriggerUp(pt)),
+            WM_RBUTTONDOWN if trigger == MouseButton::Right => Some(HookInput::TriggerDown {
+                point: pt,
+                now_ms: now,
+                chord_active: is_chord_active(trigger),
+            }),
+            WM_RBUTTONUP if trigger == MouseButton::Right => Some(HookInput::TriggerUp { point: pt }),
+            WM_MBUTTONDOWN if trigger == MouseButton::Middle => Some(HookInput::TriggerDown {
+                point: pt,
+                now_ms: now,
+                chord_active: is_chord_active(trigger),
+            }),
+            WM_MBUTTONUP if trigger == MouseButton::Middle => {
+                Some(HookInput::TriggerUp { point: pt })
+            }
             WM_XBUTTONDOWN => {
                 let btn = if (info.mouseData >> 16) == 1 {
                     MouseButton::XButton1
                 } else {
                     MouseButton::XButton2
                 };
-                (btn == trigger).then_some(HookInput::TriggerDown(pt))
+                (btn == trigger).then(|| HookInput::TriggerDown {
+                    point: pt,
+                    now_ms: now,
+                    chord_active: is_chord_active(trigger),
+                })
             }
             WM_XBUTTONUP => {
                 let btn = if (info.mouseData >> 16) == 1 {
@@ -456,7 +627,7 @@ mod win_impl {
                 } else {
                     MouseButton::XButton2
                 };
-                (btn == trigger).then_some(HookInput::TriggerUp(pt))
+                (btn == trigger).then_some(HookInput::TriggerUp { point: pt })
             }
             _ => None,
         }
@@ -466,32 +637,30 @@ mod win_impl {
         let mut suppress = false;
         if code >= 0 && lparam.0 != 0 {
             let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-            if (info.flags & LLMHF_INJECTED) == 0 {
+            let is_synthetic = (info.flags & LLMHF_INJECTED) != 0
+                || info.dwExtraInfo == GS_SYNTHETIC_EXTRA_INFO
+                || (info.dwExtraInfo & MI_WP_SIGNATURE_MASK) == MI_WP_SIGNATURE_VAL;
+            if !is_synthetic {
                 let pt = Point2::new(info.pt.x, info.pt.y);
                 let msg_id = wparam.0 as u32;
-                let (cfg, fast_skip) = {
-                    let is_down = matches!(
-                        msg_id,
-                        WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
-                    );
-                    if is_down {
-                        snapshot_config_and_ignored(pt, true)
-                    } else {
-                        snapshot_config_and_ignored(pt, false)
-                    }
-                };
+                let now = now_ms();
+                let is_down = matches!(msg_id, WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN);
+                let (cfg, fast_skip) = snapshot_config_and_ignored(pt, now, is_down);
                 if !fast_skip
-                    && let Some(ev) = classify_hook_input(msg_id, info, cfg.trigger_button)
+                    && let Some(ev) = classify_hook_input(msg_id, info, cfg.trigger_button, now)
                 {
-                    let decision = HOOK_MACHINE
-                        .with(|cell| cell.borrow_mut().handle(ev, cfg, fast_skip));
+                    let decision =
+                        HOOK_MACHINE.with(|cell| cell.borrow_mut().handle(ev, cfg, fast_skip));
                     match decision {
                         HookDecision::PassThrough => {}
                         HookDecision::SuppressOnly => {
                             suppress = true;
-                            if matches!(ev, HookInput::TriggerUp(_)) {
+                            if matches!(ev, HookInput::TriggerUp { .. }) {
                                 emit_event(RawInputEvent::MouseCancel);
                             }
+                        }
+                        HookDecision::ResetAndCancel => {
+                            emit_event(RawInputEvent::MouseCancel);
                         }
                         HookDecision::StartDrag { start, current } => {
                             emit_event(RawInputEvent::MouseDown {

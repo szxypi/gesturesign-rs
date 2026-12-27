@@ -18,8 +18,8 @@ pub mod window;
 
 pub use actuator::Win32Actuator;
 pub use input::{
-    RawInputEvent, set_mouse_hook_runtime, start_input_hooks, start_input_hooks_notified,
-    stop_input_hooks,
+    RawInputEvent, reset_mouse_hook_state, set_mouse_hook_runtime, start_input_hooks,
+    start_input_hooks_notified, stop_input_hooks,
 };
 pub use ipc::{IpcCommand, send_ipc_command, start_ipc_server};
 pub use mouse_hook::MouseHookConfig;

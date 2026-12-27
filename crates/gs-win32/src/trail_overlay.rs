@@ -25,8 +25,9 @@ mod win_impl {
         AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
         CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DIB_RGB_COLORS,
         DeleteDC, DeleteObject, DrawTextW, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-        FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, HBITMAP, HDC,
-        HFONT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, GetMonitorInfoW,
+        HBITMAP, HDC, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -102,13 +103,30 @@ mod win_impl {
             max_y = max_y.max(p.y);
         }
 
+        let tail = points
+            .last()
+            .copied()
+            .unwrap_or(gs_core::Point2 { x: 0, y: 0 });
+        let mon = unsafe { MonitorFromPoint(POINT { x: tail.x, y: tail.y }, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let has_mon = unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool();
+
         let pad = 28_i32;
         let hud_h = if hint.is_some() { 52_i32 } else { 0_i32 };
         let min_w = if hint.is_some() { 260_i32 } else { 64_i32 };
-        let raw_w = (max_x - min_x + pad * 2).clamp(min_w, 1400);
-        let raw_h = (max_y - min_y + pad * 2 + hud_h).clamp(72, 1000);
-        let origin_x = min_x - pad;
-        let origin_y = min_y - pad;
+        let raw_w = (max_x - min_x + pad * 2).clamp(min_w, 2000);
+        let raw_h = (max_y - min_y + pad * 2 + hud_h).clamp(72, 1300);
+        let mut origin_x = min_x - pad;
+        let mut origin_y = min_y - pad;
+        if has_mon {
+            let max_ox = (mi.rcWork.right - raw_w).max(mi.rcWork.left);
+            let max_oy = (mi.rcWork.bottom - raw_h).max(mi.rcWork.top);
+            origin_x = origin_x.clamp(mi.rcWork.left, max_ox);
+            origin_y = origin_y.clamp(mi.rcWork.top, max_oy);
+        }
 
         SURFACE.with(|cell| {
             let mut slot = cell.borrow_mut();

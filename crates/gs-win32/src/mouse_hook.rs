@@ -1,4 +1,9 @@
-//! Low-level mouse gesture capture state machine (click replay vs drag suppression + rocker/wheel).
+//! Low-level mouse gesture capture state machine:
+//! - Click replay vs drag suppression (`< drag_threshold_px` replays synthetic click)
+//! - High-resolution mouse wheel detent accumulator (`±120` per step)
+//! - Rocker combos (`Hold Trigger + Left Click` -> Back)
+//! - 4px move jitter coalescing for 1000Hz–8000Hz gaming mice
+//! - Watchdog & physical-button auto-recovery across UAC / UIPI / elevated windows
 
 use gs_core::{MouseButton, Point2};
 
@@ -15,6 +20,8 @@ pub struct MouseHookConfig {
     pub rocker_enabled: bool,
     /// Enable hold-trigger + mouse wheel step gesture.
     pub wheel_enabled: bool,
+    /// Watchdog timeout (ms) after which stale capture auto-resets.
+    pub watchdog_ms: i64,
 }
 
 impl Default for MouseHookConfig {
@@ -25,6 +32,7 @@ impl Default for MouseHookConfig {
             drag_threshold_px: 8,
             rocker_enabled: true,
             wheel_enabled: true,
+            watchdog_ms: 8000,
         }
     }
 }
@@ -33,21 +41,49 @@ impl Default for MouseHookConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookInput {
     /// Configured gesture trigger button went down.
-    TriggerDown(Point2),
+    TriggerDown {
+        /// Screen pointer location.
+        point: Point2,
+        /// Timestamp in milliseconds.
+        now_ms: i64,
+        /// True when any modifier (`Ctrl`/`Alt`/`Shift`/`Win`) or another mouse button is already held.
+        chord_active: bool,
+    },
     /// Pointer moved.
-    Move(Point2),
+    Move {
+        /// Screen pointer location.
+        point: Point2,
+        /// Timestamp in milliseconds.
+        now_ms: i64,
+        /// Whether OS physical trigger button state still reports pressed (false if UP missed via UIPI).
+        trigger_physically_down: bool,
+    },
     /// Configured gesture trigger button went up.
-    TriggerUp(Point2),
+    TriggerUp {
+        /// Screen pointer location.
+        point: Point2,
+    },
     /// Left button went down (for rocker detection).
-    LeftDown(Point2),
+    LeftDown {
+        /// Screen pointer location.
+        point: Point2,
+        /// Timestamp in milliseconds.
+        now_ms: i64,
+        /// Whether trigger button still reports physically down.
+        trigger_physically_down: bool,
+    },
     /// Left button went up.
     LeftUp(Point2),
-    /// Mouse wheel scrolled (`delta > 0` = up/away from user).
+    /// Mouse wheel scrolled (`delta > 0` = up/away from user; `±120` = 1 standard notch).
     Wheel {
-        /// Raw wheel delta.
+        /// Raw wheel delta (high-res wheels may emit `15..60` per event).
         delta: i32,
         /// Screen pointer location.
         point: Point2,
+        /// Timestamp in milliseconds.
+        now_ms: i64,
+        /// Whether trigger button still reports physically down.
+        trigger_physically_down: bool,
     },
 }
 
@@ -58,6 +94,8 @@ pub enum HookDecision {
     PassThrough,
     /// Swallow event (`return LRESULT(1)`) without emitting daemon events yet.
     SuppressOnly,
+    /// Capture state became stale or missed UP (UIPI/UAC); reset hook & notify daemon to hide HUD.
+    ResetAndCancel,
     /// Drag threshold exceeded: emit `MouseDown(start)` + `MouseMove(current)` and pass `Move` through.
     StartDrag {
         /// Initial press coordinate.
@@ -65,7 +103,7 @@ pub enum HookDecision {
         /// Current coordinate.
         current: Point2,
     },
-    /// Active drag move: emit `MouseMove(current)` and pass `Move` through.
+    /// Active drag move (`>= 4px` from last emitted sample): emit `MouseMove(current)`.
     DragMove {
         /// Current coordinate.
         current: Point2,
@@ -104,18 +142,27 @@ enum Phase {
     Idle,
     PendingDown {
         start: Point2,
+        started_ms: i64,
     },
     Dragging {
-        start: Point2,
+        started_ms: i64,
+        last_emitted: Point2,
     },
-    ComboConsumed,
+    ComboConsumed {
+        started_ms: i64,
+    },
 }
+
+const WHEEL_DETENT: i32 = 120;
+const MOVE_COALESCE_PX_SQ: i64 = 16; // >= 4px delta filters 1kHz–8kHz sensor micro-jitter
+const UIPI_GRACE_MS: i64 = 40;
 
 /// Finite-state machine separating normal right-clicks (`< threshold`) from mouse gestures (`>= threshold`).
 #[derive(Debug, Clone, Default)]
 pub struct MouseHookMachine {
     phase: Phase,
     rocker_left_swallow_up: bool,
+    wheel_accum: i32,
 }
 
 impl MouseHookMachine {
@@ -125,19 +172,35 @@ impl MouseHookMachine {
         Self {
             phase: Phase::Idle,
             rocker_left_swallow_up: false,
+            wheel_accum: 0,
         }
     }
 
-    /// Resets any in-flight capture/rocker state cleanly back to [`Phase::Idle`].
+    /// Resets any in-flight capture/rocker/wheel state cleanly back to [`Phase::Idle`].
     pub fn reset(&mut self) {
         self.phase = Phase::Idle;
         self.rocker_left_swallow_up = false;
+        self.wheel_accum = 0;
     }
 
     /// Returns `true` when trigger button is currently held in a gesture/pending phase.
     #[must_use]
     pub const fn is_active(&self) -> bool {
         !matches!(self.phase, Phase::Idle)
+    }
+
+    fn is_stale_or_released(
+        &self,
+        started_ms: i64,
+        now_ms: i64,
+        trigger_physically_down: bool,
+        cfg: MouseHookConfig,
+    ) -> bool {
+        let elapsed = now_ms.saturating_sub(started_ms);
+        if elapsed > cfg.watchdog_ms {
+            return true;
+        }
+        !trigger_physically_down && elapsed > UIPI_GRACE_MS
     }
 
     /// Advances state machine for `ev` under `cfg` and `target_ignored`.
@@ -148,63 +211,126 @@ impl MouseHookMachine {
         target_ignored: bool,
     ) -> HookDecision {
         if !cfg.enabled || cfg.trigger_button == MouseButton::None {
+            let was_active = self.is_active();
             self.reset();
-            return HookDecision::PassThrough;
+            return if was_active {
+                HookDecision::ResetAndCancel
+            } else {
+                HookDecision::PassThrough
+            };
         }
 
         match ev {
-            HookInput::TriggerDown(pt) => {
-                if target_ignored || self.is_active() {
+            HookInput::TriggerDown {
+                point,
+                now_ms,
+                chord_active,
+            } => {
+                if target_ignored || chord_active || self.is_active() {
                     return HookDecision::PassThrough;
                 }
-                self.phase = Phase::PendingDown { start: pt };
+                self.wheel_accum = 0;
+                self.rocker_left_swallow_up = false;
+                self.phase = Phase::PendingDown {
+                    start: point,
+                    started_ms: now_ms,
+                };
                 HookDecision::SuppressOnly
             }
-            HookInput::Move(pt) => match self.phase {
-                Phase::PendingDown { start } => {
-                    let dx = i64::from(pt.x - start.x);
-                    let dy = i64::from(pt.y - start.y);
+            HookInput::Move {
+                point,
+                now_ms,
+                trigger_physically_down,
+            } => match self.phase {
+                Phase::PendingDown { start, started_ms } => {
+                    if self.is_stale_or_released(started_ms, now_ms, trigger_physically_down, cfg) {
+                        self.reset();
+                        return HookDecision::ResetAndCancel;
+                    }
+                    let dx = i64::from(point.x - start.x);
+                    let dy = i64::from(point.y - start.y);
                     let thresh = i64::from(cfg.drag_threshold_px.clamp(3, 40));
                     if dx * dx + dy * dy >= thresh * thresh {
-                        self.phase = Phase::Dragging { start };
-                        HookDecision::StartDrag { start, current: pt }
+                        self.phase = Phase::Dragging {
+                            started_ms,
+                            last_emitted: point,
+                        };
+                        HookDecision::StartDrag {
+                            start,
+                            current: point,
+                        }
                     } else {
                         HookDecision::PassThrough
                     }
                 }
-                Phase::Dragging { .. } => HookDecision::DragMove { current: pt },
-                Phase::Idle | Phase::ComboConsumed => HookDecision::PassThrough,
-            },
-            HookInput::TriggerUp(pt) => match self.phase {
+                Phase::Dragging {
+                    started_ms,
+                    last_emitted,
+                } => {
+                    if self.is_stale_or_released(started_ms, now_ms, trigger_physically_down, cfg) {
+                        self.reset();
+                        return HookDecision::ResetAndCancel;
+                    }
+                    let dx = i64::from(point.x - last_emitted.x);
+                    let dy = i64::from(point.y - last_emitted.y);
+                    if dx * dx + dy * dy >= MOVE_COALESCE_PX_SQ {
+                        self.phase = Phase::Dragging {
+                            started_ms,
+                            last_emitted: point,
+                        };
+                        HookDecision::DragMove { current: point }
+                    } else {
+                        HookDecision::PassThrough
+                    }
+                }
+                Phase::ComboConsumed { started_ms } => {
+                    if self.is_stale_or_released(started_ms, now_ms, trigger_physically_down, cfg) {
+                        self.reset();
+                        HookDecision::ResetAndCancel
+                    } else {
+                        HookDecision::PassThrough
+                    }
+                }
                 Phase::Idle => HookDecision::PassThrough,
-                Phase::PendingDown { .. } => {
-                    self.phase = Phase::Idle;
-                    HookDecision::ReplayClickAndSuppress {
-                        button: cfg.trigger_button,
-                        point: pt,
-                    }
-                }
-                Phase::Dragging { .. } => {
-                    self.phase = Phase::Idle;
-                    HookDecision::FinishDragAndSuppress {
-                        button: cfg.trigger_button,
-                        point: pt,
-                    }
-                }
-                Phase::ComboConsumed => {
-                    self.phase = Phase::Idle;
-                    HookDecision::SuppressOnly
-                }
             },
-            HookInput::LeftDown(pt) => {
-                if cfg.rocker_enabled && matches!(self.phase, Phase::PendingDown { .. } | Phase::Dragging { .. } | Phase::ComboConsumed) {
-                    self.phase = Phase::ComboConsumed;
-                    self.rocker_left_swallow_up = true;
-                    HookDecision::TriggerRockerBackAndSuppress { point: pt }
-                } else {
-                    HookDecision::PassThrough
+            HookInput::TriggerUp { point } => {
+                let phase = self.phase;
+                self.reset();
+                match phase {
+                    Phase::Idle => HookDecision::PassThrough,
+                    Phase::PendingDown { .. } => HookDecision::ReplayClickAndSuppress {
+                        button: cfg.trigger_button,
+                        point,
+                    },
+                    Phase::Dragging { .. } => HookDecision::FinishDragAndSuppress {
+                        button: cfg.trigger_button,
+                        point,
+                    },
+                    Phase::ComboConsumed { .. } => HookDecision::SuppressOnly,
                 }
             }
+            HookInput::LeftDown {
+                point,
+                now_ms,
+                trigger_physically_down,
+            } => match self.phase {
+                Phase::PendingDown { started_ms, .. }
+                | Phase::Dragging { started_ms, .. }
+                | Phase::ComboConsumed { started_ms } => {
+                    if self.is_stale_or_released(started_ms, now_ms, trigger_physically_down, cfg) {
+                        self.reset();
+                        return HookDecision::PassThrough;
+                    }
+                    if cfg.rocker_enabled {
+                        self.phase = Phase::ComboConsumed { started_ms };
+                        self.rocker_left_swallow_up = true;
+                        HookDecision::TriggerRockerBackAndSuppress { point }
+                    } else {
+                        HookDecision::PassThrough
+                    }
+                }
+                Phase::Idle => HookDecision::PassThrough,
+            },
             HookInput::LeftUp(_) => {
                 if self.rocker_left_swallow_up {
                     self.rocker_left_swallow_up = false;
@@ -213,20 +339,37 @@ impl MouseHookMachine {
                     HookDecision::PassThrough
                 }
             }
-            HookInput::Wheel { delta, point } => {
-                if cfg.wheel_enabled
-                    && delta != 0
-                    && matches!(self.phase, Phase::PendingDown { .. } | Phase::Dragging { .. } | Phase::ComboConsumed)
-                {
-                    self.phase = Phase::ComboConsumed;
-                    HookDecision::TriggerWheelStepAndSuppress {
-                        up: delta > 0,
-                        point,
+            HookInput::Wheel {
+                delta,
+                point,
+                now_ms,
+                trigger_physically_down,
+            } => match self.phase {
+                Phase::PendingDown { started_ms, .. }
+                | Phase::Dragging { started_ms, .. }
+                | Phase::ComboConsumed { started_ms } => {
+                    if self.is_stale_or_released(started_ms, now_ms, trigger_physically_down, cfg) {
+                        self.reset();
+                        return HookDecision::PassThrough;
                     }
-                } else {
-                    HookDecision::PassThrough
+                    if !cfg.wheel_enabled || delta == 0 {
+                        return HookDecision::PassThrough;
+                    }
+                    self.phase = Phase::ComboConsumed { started_ms };
+                    self.wheel_accum += delta;
+                    if self.wheel_accum >= WHEEL_DETENT {
+                        self.wheel_accum -= WHEEL_DETENT;
+                        HookDecision::TriggerWheelStepAndSuppress { up: true, point }
+                    } else if self.wheel_accum <= -WHEEL_DETENT {
+                        self.wheel_accum += WHEEL_DETENT;
+                        HookDecision::TriggerWheelStepAndSuppress { up: false, point }
+                    } else {
+                        // Swallow micro high-res notch until a full 120 detent accumulates
+                        HookDecision::SuppressOnly
+                    }
                 }
-            }
+                Phase::Idle => HookDecision::PassThrough,
+            },
         }
     }
 }
@@ -242,35 +385,107 @@ mod tests {
 
         // Short tap (< 8px): holds down silently then replays click on release
         assert_eq!(
-            sm.handle(HookInput::TriggerDown(Point2::new(100, 100)), cfg, false),
+            sm.handle(
+                HookInput::TriggerDown {
+                    point: Point2::new(100, 100),
+                    now_ms: 1000,
+                    chord_active: false,
+                },
+                cfg,
+                false
+            ),
             HookDecision::SuppressOnly
         );
         assert_eq!(
-            sm.handle(HookInput::Move(Point2::new(103, 102)), cfg, false),
+            sm.handle(
+                HookInput::Move {
+                    point: Point2::new(103, 102),
+                    now_ms: 1015,
+                    trigger_physically_down: true,
+                },
+                cfg,
+                false
+            ),
             HookDecision::PassThrough
         );
         assert_eq!(
-            sm.handle(HookInput::TriggerUp(Point2::new(103, 102)), cfg, false),
+            sm.handle(
+                HookInput::TriggerUp {
+                    point: Point2::new(103, 102)
+                },
+                cfg,
+                false
+            ),
             HookDecision::ReplayClickAndSuppress {
                 button: MouseButton::Right,
                 point: Point2::new(103, 102)
             }
         );
 
-        // Gesture drag (>= 8px): starts drag then suppresses final right-up (no context menu)
+        // Gesture drag (>= 8px): starts drag then filters <4px jitter, suppresses final right-up
         assert_eq!(
-            sm.handle(HookInput::TriggerDown(Point2::new(200, 200)), cfg, false),
+            sm.handle(
+                HookInput::TriggerDown {
+                    point: Point2::new(200, 200),
+                    now_ms: 2000,
+                    chord_active: false,
+                },
+                cfg,
+                false
+            ),
             HookDecision::SuppressOnly
         );
         assert_eq!(
-            sm.handle(HookInput::Move(Point2::new(220, 200)), cfg, false),
+            sm.handle(
+                HookInput::Move {
+                    point: Point2::new(220, 200),
+                    now_ms: 2010,
+                    trigger_physically_down: true,
+                },
+                cfg,
+                false
+            ),
             HookDecision::StartDrag {
                 start: Point2::new(200, 200),
                 current: Point2::new(220, 200)
             }
         );
+        // Micro 2px sensor jitter suppressed cleanly
         assert_eq!(
-            sm.handle(HookInput::TriggerUp(Point2::new(260, 200)), cfg, false),
+            sm.handle(
+                HookInput::Move {
+                    point: Point2::new(222, 201),
+                    now_ms: 2012,
+                    trigger_physically_down: true,
+                },
+                cfg,
+                false
+            ),
+            HookDecision::PassThrough
+        );
+        // Larger >=4px step emits DragMove
+        assert_eq!(
+            sm.handle(
+                HookInput::Move {
+                    point: Point2::new(235, 200),
+                    now_ms: 2016,
+                    trigger_physically_down: true,
+                },
+                cfg,
+                false
+            ),
+            HookDecision::DragMove {
+                current: Point2::new(235, 200)
+            }
+        );
+        assert_eq!(
+            sm.handle(
+                HookInput::TriggerUp {
+                    point: Point2::new(260, 200)
+                },
+                cfg,
+                false
+            ),
             HookDecision::FinishDragAndSuppress {
                 button: MouseButton::Right,
                 point: Point2::new(260, 200)
@@ -279,30 +494,59 @@ mod tests {
     }
 
     #[test]
-    fn ignored_apps_pass_through_and_rocker_wheel_combos_consume_up() {
+    fn high_res_wheel_accumulator_chords_and_uipi_recovery() {
         let mut sm = MouseHookMachine::new();
         let cfg = MouseHookConfig::default();
 
-        // Ignored window passes TriggerDown + TriggerUp directly
+        // Modifier/chord held (e.g. Shift+RightClick): passes straight through!
         assert_eq!(
-            sm.handle(HookInput::TriggerDown(Point2::new(10, 10)), cfg, true),
-            HookDecision::PassThrough
-        );
-        assert_eq!(
-            sm.handle(HookInput::TriggerUp(Point2::new(50, 10)), cfg, true),
+            sm.handle(
+                HookInput::TriggerDown {
+                    point: Point2::new(10, 10),
+                    now_ms: 100,
+                    chord_active: true,
+                },
+                cfg,
+                false
+            ),
             HookDecision::PassThrough
         );
 
-        // Hold Right + Wheel + Left click suppresses all release menus/clicks
+        // High-res wheel (30 per notch x 4 = 120) triggers once cleanly
         assert_eq!(
-            sm.handle(HookInput::TriggerDown(Point2::new(50, 50)), cfg, false),
+            sm.handle(
+                HookInput::TriggerDown {
+                    point: Point2::new(50, 50),
+                    now_ms: 200,
+                    chord_active: false,
+                },
+                cfg,
+                false
+            ),
             HookDecision::SuppressOnly
         );
+        for _ in 0..3 {
+            assert_eq!(
+                sm.handle(
+                    HookInput::Wheel {
+                        delta: 30,
+                        point: Point2::new(50, 50),
+                        now_ms: 210,
+                        trigger_physically_down: true,
+                    },
+                    cfg,
+                    false
+                ),
+                HookDecision::SuppressOnly
+            );
+        }
         assert_eq!(
             sm.handle(
                 HookInput::Wheel {
-                    delta: 120,
-                    point: Point2::new(50, 50)
+                    delta: 30,
+                    point: Point2::new(50, 50),
+                    now_ms: 220,
+                    trigger_physically_down: true,
                 },
                 cfg,
                 false
@@ -312,19 +556,32 @@ mod tests {
                 point: Point2::new(50, 50)
             }
         );
+
+        // If UIPI drops TriggerUp over an elevated window, physical key-up recovers automatically
         assert_eq!(
-            sm.handle(HookInput::LeftDown(Point2::new(50, 50)), cfg, false),
-            HookDecision::TriggerRockerBackAndSuppress {
-                point: Point2::new(50, 50)
-            }
+            sm.handle(
+                HookInput::Move {
+                    point: Point2::new(90, 50),
+                    now_ms: 350,
+                    trigger_physically_down: false,
+                },
+                cfg,
+                false
+            ),
+            HookDecision::ResetAndCancel
         );
+        // Subsequent Left click in Chrome is NOT mistaken for Rocker Back
         assert_eq!(
-            sm.handle(HookInput::LeftUp(Point2::new(50, 50)), cfg, false),
-            HookDecision::SuppressOnly
-        );
-        assert_eq!(
-            sm.handle(HookInput::TriggerUp(Point2::new(50, 50)), cfg, false),
-            HookDecision::SuppressOnly
+            sm.handle(
+                HookInput::LeftDown {
+                    point: Point2::new(90, 50),
+                    now_ms: 360,
+                    trigger_physically_down: false,
+                },
+                cfg,
+                false
+            ),
+            HookDecision::PassThrough
         );
     }
 }

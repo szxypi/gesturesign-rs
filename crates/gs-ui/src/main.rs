@@ -18,8 +18,9 @@ use gpui::{
 use gs_core::TipTapContact;
 use gs_daemon::CaptureMode;
 use gs_win32::{
-    IpcCommand, RawInputEvent, Win32Actuator, hide_trail_overlay, start_input_hooks_notified,
-    start_ipc_server, stop_input_hooks, update_trail_overlay, window_context_at_point,
+    IpcCommand, RawInputEvent, Win32Actuator, hide_trail_overlay, reset_mouse_hook_state,
+    start_input_hooks_notified, start_ipc_server, stop_input_hooks, update_trail_overlay,
+    window_context_at_point,
 };
 use shell::GestureSignShell;
 use state::{NavTab, UiState};
@@ -165,18 +166,80 @@ fn render_mouse_trail_hud(state: &mut UiState, tail: Option<gs_core::Point2>) {
     update_trail_overlay(&pts, argb, state.config.visual_feedback_width, label.as_deref());
 }
 
-fn handle_raw_input(
+fn has_valid_mouse_span(strokes: &[Vec<gs_core::Point2>]) -> bool {
+    let Some(s) = strokes.first() else {
+        return false;
+    };
+    if s.len() < 2 {
+        return false;
+    }
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+    for p in s {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    let dx = i64::from(max_x - min_x);
+    let dy = i64::from(max_y - min_y);
+    dx * dx + dy * dy >= 14 * 14
+}
+
+fn handle_raw_input_batch(
+    hook_rx: &std::sync::mpsc::Receiver<RawInputEvent>,
+    shell_entity: &Entity<GestureSignShell>,
+    actuator: &Win32Actuator,
+    last_hud_ms: &mut i64,
+    cx: &mut App,
+) {
+    let mut moved_tail: Option<gs_core::Point2> = None;
+    while let Ok(ev) = hook_rx.try_recv() {
+        let ts = now_ms();
+        match ev {
+            RawInputEvent::MouseMove { point } => {
+                moved_tail = Some(point);
+                shell_entity.update(cx, |shell, _| {
+                    shell.state.daemon.capture.push_mouse_point(point, ts);
+                });
+            }
+            other => {
+                if let Some(tail) = moved_tail.take()
+                    && ts - *last_hud_ms >= 8
+                {
+                    *last_hud_ms = ts;
+                    shell_entity.update(cx, |shell, _| {
+                        render_mouse_trail_hud(&mut shell.state, Some(tail));
+                    });
+                }
+                handle_raw_input_single(other, shell_entity, actuator, last_hud_ms, ts, cx);
+            }
+        }
+    }
+    if let Some(tail) = moved_tail {
+        let ts = now_ms();
+        if ts - *last_hud_ms >= 8 {
+            *last_hud_ms = ts;
+            shell_entity.update(cx, |shell, _| {
+                render_mouse_trail_hud(&mut shell.state, Some(tail));
+            });
+        }
+    }
+}
+
+fn handle_raw_input_single(
     ev: RawInputEvent,
     shell_entity: &Entity<GestureSignShell>,
     actuator: &Win32Actuator,
+    last_hud_ms: &mut i64,
+    ts: i64,
     cx: &mut App,
 ) {
     shell_entity.update(cx, |shell, cx| {
         let mut dirty = false;
-        let ts = now_ms();
         match ev {
             RawInputEvent::MouseDown { button, point } => {
                 if button == shell.state.config.mouse_gesture_button {
+                    *last_hud_ms = ts;
                     shell.state.active_mouse_window = Some(window_context_at_point(point.x, point.y));
                     shell.state.daemon.capture.begin_mouse(button, point, ts);
                     render_mouse_trail_hud(&mut shell.state, None);
@@ -184,13 +247,16 @@ fn handle_raw_input(
             }
             RawInputEvent::MouseMove { point } => {
                 shell.state.daemon.capture.push_mouse_point(point, ts);
-                render_mouse_trail_hud(&mut shell.state, Some(point));
+                if ts - *last_hud_ms >= 8 {
+                    *last_hud_ms = ts;
+                    render_mouse_trail_hud(&mut shell.state, Some(point));
+                }
             }
             RawInputEvent::MouseUp { button, point } => {
                 hide_trail_overlay();
                 let win_opt = shell.state.active_mouse_window.take();
                 if let Some(strokes) = shell.state.daemon.capture.finish_mouse(button)
-                    && strokes.first().is_some_and(|s| s.len() >= 2)
+                    && has_valid_mouse_span(&strokes)
                 {
                     let win = win_opt.unwrap_or_else(|| window_context_at_point(point.x, point.y));
                     let outcome = shell.state.daemon.process_completed_strokes(
@@ -314,6 +380,8 @@ fn handle_ipc_command(
                 shell.state.active_tab = NavTab::QuickActions;
             }
             IpcCommand::RecoverInput => {
+                reset_mouse_hook_state();
+                hide_trail_overlay();
                 shell.state.daemon.capture.cancel();
                 shell.state.daemon.tiptap.reset();
             }
@@ -363,6 +431,8 @@ fn handle_tray_command(
             false
         }
         TrayCommand::RecoverInput => {
+            reset_mouse_hook_state();
+            hide_trail_overlay();
             shell_entity.update(cx, |shell, cx| {
                 shell.state.daemon.capture.cancel();
                 shell.state.daemon.tiptap.reset();
@@ -416,15 +486,14 @@ fn main() {
         let loop_shell = shell_entity.clone();
         cx.spawn(async move |cx| {
             let actuator = Win32Actuator;
+            let mut last_hud_ms = 0_i64;
             loop {
                 // True event-driven wakeup: 0.00% idle CPU & 0 background timer wakeups.
                 signal.notified().await;
 
                 let mut should_quit = false;
                 cx.update(|cx| {
-                    while let Ok(ev) = hook_rx.try_recv() {
-                        handle_raw_input(ev, &loop_shell, &actuator, cx);
-                    }
+                    handle_raw_input_batch(&hook_rx, &loop_shell, &actuator, &mut last_hud_ms, cx);
                     while let Ok(cmd) = ipc_rx.try_recv() {
                         if handle_ipc_command(cmd, &loop_shell, cx) {
                             should_quit = true;
