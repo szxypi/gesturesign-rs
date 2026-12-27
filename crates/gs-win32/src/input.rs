@@ -173,11 +173,11 @@ mod win_impl {
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOD_ALT, MOD_CONTROL, MOUSEEVENTF_MIDDLEDOWN,
-        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN,
-        MOUSEEVENTF_XUP, MOUSEINPUT, RegisterHotKey, SendInput, UnregisterHotKey, VK_CONTROL,
-        VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_XBUTTON1,
-        VK_XBUTTON2,
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOD_ALT, MOD_CONTROL, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, RegisterHotKey,
+        SendInput, UnregisterHotKey, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU,
+        VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
     };
     use windows::Win32::UI::Input::{
         RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, GetRawInputData,
@@ -385,12 +385,24 @@ mod win_impl {
                 break;
             };
             let _ = unsafe { SetCursorPos(pt.x, pt.y) };
+            let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
             let (down_flag, up_flag, data) = match button {
                 MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0_u32),
                 MouseButton::XButton1 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1_u32),
                 MouseButton::XButton2 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2_u32),
-                MouseButton::Right | MouseButton::Left | MouseButton::None => {
-                    (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0_u32)
+                MouseButton::Left => {
+                    if swapped {
+                        (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0_u32)
+                    } else {
+                        (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0_u32)
+                    }
+                }
+                MouseButton::Right | MouseButton::None => {
+                    if swapped {
+                        (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0_u32)
+                    } else {
+                        (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0_u32)
+                    }
                 }
             };
             let make = |flags| INPUT {
@@ -533,6 +545,8 @@ mod win_impl {
             }
             WM_DISPLAYCHANGE => {
                 invalidate_display_cache();
+                HOOK_MACHINE.with(|cell| cell.borrow_mut().reset());
+                emit_event(RawInputEvent::MouseCancel);
                 LRESULT(0)
             }
             WM_HOTKEY => {
@@ -600,19 +614,27 @@ mod win_impl {
                     trigger_physically_down: is_trigger_physically_down(trigger),
                 })
             }
-            WM_RBUTTONDOWN if trigger == MouseButton::Right => Some(HookInput::TriggerDown {
-                point: pt,
-                now_ms: now,
-                chord_active: is_chord_active(trigger),
-                dpi_scale_pct: monitor_metrics_at(pt.x, pt.y).dpi_scale_pct,
-            }),
+            WM_RBUTTONDOWN if trigger == MouseButton::Right => {
+                let mon = monitor_metrics_at(pt.x, pt.y);
+                Some(HookInput::TriggerDown {
+                    point: pt,
+                    now_ms: now,
+                    chord_active: is_chord_active(trigger),
+                    dpi_scale_pct: mon.dpi_scale_pct,
+                    injected_source: (info.flags & LLMHF_INJECTED) != 0 || mon.is_remote_session,
+                })
+            }
             WM_RBUTTONUP if trigger == MouseButton::Right => Some(HookInput::TriggerUp { point: pt }),
-            WM_MBUTTONDOWN if trigger == MouseButton::Middle => Some(HookInput::TriggerDown {
-                point: pt,
-                now_ms: now,
-                chord_active: is_chord_active(trigger),
-                dpi_scale_pct: monitor_metrics_at(pt.x, pt.y).dpi_scale_pct,
-            }),
+            WM_MBUTTONDOWN if trigger == MouseButton::Middle => {
+                let mon = monitor_metrics_at(pt.x, pt.y);
+                Some(HookInput::TriggerDown {
+                    point: pt,
+                    now_ms: now,
+                    chord_active: is_chord_active(trigger),
+                    dpi_scale_pct: mon.dpi_scale_pct,
+                    injected_source: (info.flags & LLMHF_INJECTED) != 0 || mon.is_remote_session,
+                })
+            }
             WM_MBUTTONUP if trigger == MouseButton::Middle => {
                 Some(HookInput::TriggerUp { point: pt })
             }
@@ -622,11 +644,15 @@ mod win_impl {
                 } else {
                     MouseButton::XButton2
                 };
-                (btn == trigger).then(|| HookInput::TriggerDown {
-                    point: pt,
-                    now_ms: now,
-                    chord_active: is_chord_active(trigger),
-                    dpi_scale_pct: monitor_metrics_at(pt.x, pt.y).dpi_scale_pct,
+                (btn == trigger).then(|| {
+                    let mon = monitor_metrics_at(pt.x, pt.y);
+                    HookInput::TriggerDown {
+                        point: pt,
+                        now_ms: now,
+                        chord_active: is_chord_active(trigger),
+                        dpi_scale_pct: mon.dpi_scale_pct,
+                        injected_source: (info.flags & LLMHF_INJECTED) != 0 || mon.is_remote_session,
+                    }
                 })
             }
             WM_XBUTTONUP => {
@@ -645,10 +671,11 @@ mod win_impl {
         let mut suppress = false;
         if code >= 0 && lparam.0 != 0 {
             let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-            let is_synthetic = (info.flags & LLMHF_INJECTED) != 0
-                || info.dwExtraInfo == GS_SYNTHETIC_EXTRA_INFO
+            // Ignore our own replayed clicks / synthetic actions and Windows legacy touch-to-mouse
+            // promotion, while ALLOWING RDP / RustDesk / ToDesk / AnyDesk (`LLMHF_INJECTED`) input.
+            let is_self_or_touch = info.dwExtraInfo == GS_SYNTHETIC_EXTRA_INFO
                 || (info.dwExtraInfo & MI_WP_SIGNATURE_MASK) == MI_WP_SIGNATURE_VAL;
-            if !is_synthetic {
+            if !is_self_or_touch {
                 let pt = Point2::new(info.pt.x, info.pt.y);
                 let msg_id = wparam.0 as u32;
                 let now = now_ms();

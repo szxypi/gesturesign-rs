@@ -629,6 +629,7 @@ mod win_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::display::hud_interval_for_display;
 
     #[test]
     fn cross_monitor_and_asymmetric_4k_overlay_layout() {
@@ -637,7 +638,8 @@ mod tests {
             dpi_scale: 2.0,
             dpi_scale_pct: 200,
             refresh_hz: 144,
-            hud_interval_ms: 6,
+            hud_interval_ms: hud_interval_for_display(144, false),
+            is_remote_session: false,
             monitor_rect: (1920, -1080, 5760, 1080),
             work_rect: (1920, -1080, 5760, 1000),
             virtual_rect: (0, -1080, 5760, 1080),

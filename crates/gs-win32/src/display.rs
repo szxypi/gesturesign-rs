@@ -21,8 +21,10 @@ pub struct DisplayMetrics {
     pub dpi_scale_pct: u16,
     /// Display refresh rate in Hz (`60`, `120`, `144`, `240`, etc.).
     pub refresh_hz: u32,
-    /// Frame-paced HUD redraw interval matched to `refresh_hz` (`3`..=`16` ms).
+    /// Frame-paced HUD redraw interval matched to `refresh_hz` (`3`..=`20` ms).
     pub hud_interval_ms: i64,
+    /// True when running inside a Windows Terminal Services / RDP remote session (`SM_REMOTESESSION`).
+    pub is_remote_session: bool,
     /// Monitor bounds `(left, top, right, bottom)` in physical pixels.
     pub monitor_rect: (i32, i32, i32, i32),
     /// Work area `(left, top, right, bottom)` excluding taskbar in physical pixels.
@@ -38,10 +40,22 @@ impl Default for DisplayMetrics {
             dpi_scale_pct: 100,
             refresh_hz: 60,
             hud_interval_ms: 16,
+            is_remote_session: false,
             monitor_rect: (0, 0, 1920, 1080),
             work_rect: (0, 0, 1920, 1040),
             virtual_rect: (0, 0, 1920, 1080),
         }
+    }
+}
+
+/// Computes HUD redraw interval (ms) synced to native refresh rate (`3..=16 ms` local, `>= 20 ms` over RDP).
+#[must_use]
+pub const fn hud_interval_for_display(refresh_hz: u32, is_remote_session: bool) -> i64 {
+    let base = refresh_to_hud_interval_ms(refresh_hz);
+    if is_remote_session && base < 20 {
+        20
+    } else {
+        base
     }
 }
 
@@ -112,7 +126,7 @@ pub fn monitor_metrics_at(x: i32, y: i32) -> DisplayMetrics {
 
 #[cfg(windows)]
 mod win_impl {
-    use super::{DisplayMetrics, monotonic_ms, refresh_to_hud_interval_ms};
+    use super::{DisplayMetrics, hud_interval_for_display, monotonic_ms};
     use std::cell::{Cell, RefCell};
     use std::sync::atomic::{AtomicU64, Ordering};
     use windows::Win32::Foundation::POINT;
@@ -125,8 +139,8 @@ mod win_impl {
         SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
     use windows::core::PCWSTR;
 
@@ -160,6 +174,7 @@ mod win_impl {
                         dpi_scale_pct: 100,
                         refresh_hz: 60,
                         hud_interval_ms: 16,
+                        is_remote_session: false,
                         monitor_rect: (0, 0, 1920, 1080),
                         work_rect: (0, 0, 1920, 1040),
                         virtual_rect: (0, 0, 1920, 1080),
@@ -309,12 +324,14 @@ mod win_impl {
         if has_mode && dm.dmDisplayFrequency > 1 {
             refresh_hz = dm.dmDisplayFrequency.clamp(24, 500);
         }
+        let is_remote_session = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
 
         DisplayMetrics {
             dpi_scale,
             dpi_scale_pct,
             refresh_hz,
-            hud_interval_ms: refresh_to_hud_interval_ms(refresh_hz),
+            hud_interval_ms: hud_interval_for_display(refresh_hz, is_remote_session),
+            is_remote_session,
             monitor_rect,
             work_rect,
             virtual_rect,
@@ -335,6 +352,8 @@ mod tests {
         assert_eq!(refresh_to_hud_interval_ms(165), 6);
         assert_eq!(refresh_to_hud_interval_ms(240), 4);
         assert_eq!(refresh_to_hud_interval_ms(360), 3);
+        assert_eq!(hud_interval_for_display(144, false), 6);
+        assert_eq!(hud_interval_for_display(144, true), 20);
 
         assert_eq!(scale_logical_px(8, 100), 8);
         assert_eq!(scale_logical_px(8, 150), 12);

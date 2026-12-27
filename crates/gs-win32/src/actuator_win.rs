@@ -19,9 +19,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
-    SetWindowPos, ShowWindow, WS_EX_TOPMOST,
+    GWL_EXSTYLE, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, HWND_NOTOPMOST,
+    HWND_TOPMOST, IsZoomed, SM_SWAPBUTTON, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOMOVE,
+    SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow, WS_EX_TOPMOST,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -109,7 +109,7 @@ pub fn send_unicode_text(text: &str) -> Result<(), String> {
                         wScan: unit,
                         dwFlags: flags,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: GS_SYNTHETIC_EXTRA_INFO,
                     },
                 },
             });
@@ -132,18 +132,23 @@ pub fn send_mouse(settings: &MouseActionSettings, _point: (i32, i32)) -> Result<
                 mouseData: data,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: GS_SYNTHETIC_EXTRA_INFO,
             },
         },
     };
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    let left_down = if swapped { MOUSEEVENTF_RIGHTDOWN } else { MOUSEEVENTF_LEFTDOWN };
+    let left_up = if swapped { MOUSEEVENTF_RIGHTUP } else { MOUSEEVENTF_LEFTUP };
+    let right_down = if swapped { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_RIGHTDOWN };
+    let right_up = if swapped { MOUSEEVENTF_LEFTUP } else { MOUSEEVENTF_RIGHTUP };
     match settings.kind {
         MouseActionKind::LeftClick => {
-            inputs.push(make(MOUSEEVENTF_LEFTDOWN, 0));
-            inputs.push(make(MOUSEEVENTF_LEFTUP, 0));
+            inputs.push(make(left_down, 0));
+            inputs.push(make(left_up, 0));
         }
         MouseActionKind::RightClick => {
-            inputs.push(make(MOUSEEVENTF_RIGHTDOWN, 0));
-            inputs.push(make(MOUSEEVENTF_RIGHTUP, 0));
+            inputs.push(make(right_down, 0));
+            inputs.push(make(right_up, 0));
         }
         MouseActionKind::MiddleClick => {
             inputs.push(make(MOUSEEVENTF_MIDDLEDOWN, 0));
@@ -151,8 +156,8 @@ pub fn send_mouse(settings: &MouseActionSettings, _point: (i32, i32)) -> Result<
         }
         MouseActionKind::DoubleClick => {
             for _ in 0..2 {
-                inputs.push(make(MOUSEEVENTF_LEFTDOWN, 0));
-                inputs.push(make(MOUSEEVENTF_LEFTUP, 0));
+                inputs.push(make(left_down, 0));
+                inputs.push(make(left_up, 0));
             }
         }
         MouseActionKind::WheelUp => {

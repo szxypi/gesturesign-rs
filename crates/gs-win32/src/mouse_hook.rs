@@ -50,6 +50,9 @@ pub enum HookInput {
         chord_active: bool,
         /// Active monitor DPI scaling percentage (`100` = 96 DPI, `200` = 192 DPI).
         dpi_scale_pct: u16,
+        /// True for RDP/remote-control injected mouse sessions (`LLMHF_INJECTED` or `SM_REMOTESESSION`),
+        /// where OS `GetAsyncKeyState` hardware polling does not track virtual button holds.
+        injected_source: bool,
     },
     /// Pointer moved.
     Move {
@@ -178,6 +181,7 @@ pub struct MouseHookMachine {
     rocker_left_swallow_up: bool,
     wheel_accum: i32,
     active_dpi_pct: u16,
+    active_injected_source: bool,
 }
 
 impl MouseHookMachine {
@@ -189,6 +193,7 @@ impl MouseHookMachine {
             rocker_left_swallow_up: false,
             wheel_accum: 0,
             active_dpi_pct: 100,
+            active_injected_source: false,
         }
     }
 
@@ -198,6 +203,7 @@ impl MouseHookMachine {
         self.rocker_left_swallow_up = false;
         self.wheel_accum = 0;
         self.active_dpi_pct = 100;
+        self.active_injected_source = false;
     }
 
     /// Returns `true` when trigger button is currently held in a gesture/pending phase.
@@ -217,7 +223,7 @@ impl MouseHookMachine {
         if elapsed > cfg.watchdog_ms {
             return true;
         }
-        !trigger_physically_down && elapsed > UIPI_GRACE_MS
+        !self.active_injected_source && !trigger_physically_down && elapsed > UIPI_GRACE_MS
     }
 
     /// Advances state machine for `ev` under `cfg` and `target_ignored`.
@@ -243,6 +249,7 @@ impl MouseHookMachine {
                 now_ms,
                 chord_active,
                 dpi_scale_pct,
+                injected_source,
             } => {
                 if target_ignored || chord_active || self.is_active() {
                     return HookDecision::PassThrough;
@@ -250,6 +257,7 @@ impl MouseHookMachine {
                 self.wheel_accum = 0;
                 self.rocker_left_swallow_up = false;
                 self.active_dpi_pct = dpi_scale_pct.clamp(100, 400);
+                self.active_injected_source = injected_source;
                 self.phase = Phase::PendingDown {
                     start: point,
                     started_ms: now_ms,
@@ -411,6 +419,7 @@ mod tests {
                     now_ms: 1000,
                     chord_active: false,
                     dpi_scale_pct: 100,
+                    injected_source: false,
                 },
                 cfg,
                 false
@@ -451,6 +460,7 @@ mod tests {
                     now_ms: 2000,
                     chord_active: false,
                     dpi_scale_pct: 100,
+                    injected_source: false,
                 },
                 cfg,
                 false
@@ -528,6 +538,7 @@ mod tests {
                     now_ms: 100,
                     chord_active: true,
                     dpi_scale_pct: 100,
+                    injected_source: false,
                 },
                 cfg,
                 false
@@ -543,6 +554,7 @@ mod tests {
                     now_ms: 200,
                     chord_active: false,
                     dpi_scale_pct: 100,
+                    injected_source: false,
                 },
                 cfg,
                 false
@@ -622,6 +634,7 @@ mod tests {
                     now_ms: 1000,
                     chord_active: false,
                     dpi_scale_pct: 200,
+                    injected_source: false,
                 },
                 cfg,
                 false
@@ -681,6 +694,99 @@ mod tests {
             ),
             HookDecision::DragMove {
                 current: Point2::new(528, 500),
+            }
+        );
+    }
+
+    #[test]
+    fn remote_desktop_injected_drag_and_click_replay_work_reliably() {
+        let mut sm = MouseHookMachine::new();
+        let cfg = MouseHookConfig::default();
+
+        // RDP / RustDesk virtual right-click drag where GetAsyncKeyState returns false after >40ms
+        assert_eq!(
+            sm.handle(
+                HookInput::TriggerDown {
+                    point: Point2::new(300, 300),
+                    now_ms: 1000,
+                    chord_active: false,
+                    dpi_scale_pct: 100,
+                    injected_source: true,
+                },
+                cfg,
+                false
+            ),
+            HookDecision::SuppressOnly
+        );
+        assert_eq!(
+            sm.handle(
+                HookInput::Move {
+                    point: Point2::new(350, 300),
+                    now_ms: 1120,
+                    trigger_physically_down: false,
+                },
+                cfg,
+                false
+            ),
+            HookDecision::StartDrag {
+                start: Point2::new(300, 300),
+                current: Point2::new(350, 300),
+            }
+        );
+        assert_eq!(
+            sm.handle(
+                HookInput::Move {
+                    point: Point2::new(410, 300),
+                    now_ms: 1220,
+                    trigger_physically_down: false,
+                },
+                cfg,
+                false
+            ),
+            HookDecision::DragMove {
+                current: Point2::new(410, 300),
+            }
+        );
+        assert_eq!(
+            sm.handle(
+                HookInput::TriggerUp {
+                    point: Point2::new(410, 300)
+                },
+                cfg,
+                false
+            ),
+            HookDecision::FinishDragAndSuppress {
+                button: MouseButton::Right,
+                point: Point2::new(410, 300),
+            }
+        );
+
+        // Quick RDP right-click still replays cleanly on release
+        assert_eq!(
+            sm.handle(
+                HookInput::TriggerDown {
+                    point: Point2::new(300, 300),
+                    now_ms: 2000,
+                    chord_active: false,
+                    dpi_scale_pct: 100,
+                    injected_source: true,
+                },
+                cfg,
+                false
+            ),
+            HookDecision::SuppressOnly
+        );
+        assert_eq!(
+            sm.handle(
+                HookInput::TriggerUp {
+                    point: Point2::new(302, 301)
+                },
+                cfg,
+                false
+            ),
+            HookDecision::ReplayClickAndSuppress {
+                button: MouseButton::Right,
+                point: Point2::new(302, 301),
             }
         );
     }
