@@ -1,0 +1,528 @@
+//! Application UI state, persistence, embedded defaults, and daemon synchronization.
+
+use crate::theme::GsTheme;
+use gs_core::{
+    AppConfig, ApplicationManager, Gesture, GestureManager, IntentFrame, IntentLabel, IntentModel,
+    IntentPoint, IntentSample, Point2, PointPattern, RadialMenuStore,
+};
+use gs_daemon::DaemonState;
+use gs_i18n::{LocaleInfo, Translator};
+use gs_win32::{IpcCommand, send_ipc_command};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+const DEFAULT_MOUSE_GESTURES_JSON: &str = include_str!("../../../assets/defaults/MouseGestures.gest");
+const DEFAULT_GESTURES_JSON: &str = include_str!("../../../assets/defaults/Gestures.gest");
+const DEFAULT_ACTIONS_JSON: &str = include_str!("../../../assets/defaults/MouseActions.gsa");
+
+/// Primary navigation sections matching GestureSign V2 WinUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NavTab {
+    /// Application-specific & Global actions.
+    #[default]
+    Actions,
+    /// Excluded applications.
+    Ignored,
+    /// Multi-finger gesture templates & drawing recorder.
+    Gestures,
+    /// Shared Action Library & presets.
+    Library,
+    /// Radial Pie Menu editor & global shortcut.
+    QuickActions,
+    /// TipTap & 4-edge click/swipe bindings.
+    TipTapEdges,
+    /// Local Intent Learning & AI Veto.
+    IntentLearning,
+    /// Input, Accessibility, Language, Sync, Diagnostics.
+    Options,
+    /// Version & architecture overview.
+    About,
+}
+
+impl NavTab {
+    /// Ordered navigation items (Simplified Chinese UI).
+    #[must_use]
+    pub const fn all() -> &'static [(Self, &'static str, &'static str)] {
+        &[
+            (Self::Actions, "动作规则", "⚡"),
+            (Self::Ignored, "忽略应用", "🚫"),
+            (Self::Gestures, "手势库", "✋"),
+            (Self::Library, "动作模板", "📚"),
+            (Self::QuickActions, "快捷轮盘", "🎯"),
+            (Self::TipTapEdges, "点按与边缘", "👆"),
+            (Self::IntentLearning, "意图识别", "🧠"),
+            (Self::Options, "系统选项", "⚙"),
+            (Self::About, "关于", "ℹ"),
+        ]
+    }
+}
+
+/// Recording target on the interactive GPUI gesture canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PadMode {
+    /// Recording a new/retrained gesture template on the Gestures page.
+    #[default]
+    GestureTemplate,
+    /// Recording a scroll sample for Intent Learning.
+    IntentScroll,
+    /// Recording an intentional gesture sample for Intent Learning.
+    IntentGesture,
+}
+
+/// Complete mutable UI model owned by the GPUI shell view.
+pub struct UiState {
+    /// Shared configuration directory (`~/.GestureSignV2` or OneDrive).
+    pub data_dir: PathBuf,
+    /// Locales directory path if present on disk.
+    pub locales_dir: Option<PathBuf>,
+    /// User configuration.
+    pub config: AppConfig,
+    /// Gesture template manager.
+    pub gestures: GestureManager,
+    /// Application rules & actions manager.
+    pub apps: ApplicationManager,
+    /// Radial Pie Menu store.
+    pub radial_menus: RadialMenuStore,
+    /// Local intent training samples.
+    pub intent_samples: Vec<IntentSample>,
+    /// Latest trained intent logistic model.
+    pub intent_model: Option<IntentModel>,
+    /// Active UI translator.
+    pub translator: Translator,
+    /// Available locales.
+    pub available_locales: Vec<LocaleInfo>,
+    /// Embedded / synced daemon state for live testing & diagnostics.
+    pub daemon: DaemonState,
+    /// Active navigation tab.
+    pub active_tab: NavTab,
+    /// Global search query across actions, gestures, and settings.
+    pub search_query: String,
+    /// Selected application rule index on Actions page.
+    pub selected_app_idx: usize,
+    /// Selected action index within selected app rule.
+    pub selected_action_idx: usize,
+    /// Selected gesture filter (`0` = All, `1..=5` = finger count).
+    pub gesture_finger_filter: usize,
+    /// Selected gesture index on Gestures page.
+    pub selected_gesture_idx: usize,
+    /// Selected radial menu index on Quick Actions page.
+    pub selected_menu_idx: usize,
+    /// Interactive drawing pad strokes (multi-stage supported).
+    pub pad_strokes: Vec<Vec<Point2>>,
+    /// Active stroke currently being dragged with pointer.
+    pub active_pad_stroke: Vec<Point2>,
+    /// Last painted `(origin_x, origin_y, width, height)` of the interactive pad in window px.
+    pub pad_bounds: Arc<Mutex<(f32, f32, f32, f32)>>,
+    /// Live match preview name while drawing.
+    pub pad_preview_match: Option<String>,
+    /// Name input buffer for new/renamed gestures or items.
+    pub draft_name: String,
+    /// Batch process list input buffer on the Ignored Applications page.
+    pub batch_ignored_input: String,
+    /// What the interactive pad currently feeds.
+    pub pad_mode: PadMode,
+    /// Whether the standalone native Pie Menu test overlay is currently shown.
+    pub show_pie_overlay: bool,
+    /// Active status toast message.
+    pub status_banner: Option<String>,
+    /// Hovered wedge index in PieMenu preview.
+    pub hovered_pie_wedge: Option<usize>,
+    /// Active text input focus target (`Search`, `DraftName`, `BatchIgnored`).
+    pub active_input: Option<ActiveTextInput>,
+}
+
+/// Identifies which text field receives keyboard typing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTextInput {
+    /// Top bar global search box.
+    Search,
+    /// Draft gesture / action name field.
+    DraftName,
+    /// Batch process list field on Ignored Applications page.
+    BatchIgnored,
+}
+
+fn default_mouse_first_gestures() -> GestureManager {
+    let mut merged =
+        GestureManager::from_json_str(DEFAULT_MOUSE_GESTURES_JSON).unwrap_or_default();
+    if let Ok(touch) = GestureManager::from_json_str(DEFAULT_GESTURES_JSON) {
+        for g in touch.gestures() {
+            merged.upsert_gesture(g.clone());
+        }
+    }
+    merged
+}
+
+impl UiState {
+    /// Loads configuration, defaults, gestures, apps, radial menus, and locales.
+    #[must_use]
+    pub fn load() -> Self {
+        let initial_cfg = AppConfig::default();
+        let data_dir = AppConfig::resolve_data_dir(initial_cfg.data_location);
+        let config = AppConfig::load_or_default(&data_dir.join("GestureSign.rs.json"))
+            .unwrap_or(initial_cfg);
+        let data_dir = AppConfig::resolve_data_dir(config.data_location);
+
+        let gestures_path = data_dir.join("Gestures.gest");
+        let gestures = if gestures_path.exists() {
+            GestureManager::load_from_file(&gestures_path)
+                .unwrap_or_else(|_| default_mouse_first_gestures())
+        } else {
+            default_mouse_first_gestures()
+        };
+
+        let actions_path = data_dir.join("Actions.gsa");
+        let apps = if actions_path.exists() {
+            ApplicationManager::load_from_file(&actions_path).unwrap_or_else(|_| {
+                ApplicationManager::from_json_str(DEFAULT_ACTIONS_JSON).unwrap_or_default()
+            })
+        } else {
+            ApplicationManager::from_json_str(DEFAULT_ACTIONS_JSON).unwrap_or_default()
+        };
+
+        let radial_menus = RadialMenuStore::load_or_default(&data_dir.join("RadialMenus.json"))
+            .unwrap_or_default();
+
+        let exe_locales = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("assets").join("locales")));
+        let locales_dir = [
+            Some(PathBuf::from("assets/locales")),
+            exe_locales,
+            Some(PathBuf::from("Languages/UI")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|p| p.exists());
+
+        let translator = Translator::for_locale(&config.language, locales_dir.as_deref());
+        let available_locales = Translator::available_locales(locales_dir.as_deref());
+        let daemon = DaemonState::new(config.clone(), gestures.clone(), apps.clone());
+
+        Self {
+            data_dir,
+            locales_dir,
+            config,
+            gestures,
+            apps,
+            radial_menus,
+            intent_samples: Vec::new(),
+            intent_model: None,
+            translator,
+            available_locales,
+            daemon,
+            active_tab: NavTab::Actions,
+            search_query: String::new(),
+            selected_app_idx: 0,
+            selected_action_idx: 0,
+            gesture_finger_filter: 0,
+            selected_gesture_idx: 0,
+            selected_menu_idx: 0,
+            pad_strokes: Vec::new(),
+            active_pad_stroke: Vec::new(),
+            pad_bounds: Arc::new(Mutex::new((0.0, 0.0, 310.0, 220.0))),
+            pad_preview_match: None,
+            draft_name: String::new(),
+            batch_ignored_input: String::new(),
+            pad_mode: PadMode::GestureTemplate,
+            show_pie_overlay: false,
+            status_banner: None,
+            hovered_pie_wedge: None,
+            active_input: None,
+        }
+    }
+
+    /// Computes active [`GsTheme`] respecting accessibility & RTL settings.
+    #[must_use]
+    pub fn theme(&self) -> GsTheme {
+        GsTheme::from_mode(
+            self.config.theme_mode,
+            self.translator.is_rtl(),
+            self.config.accessibility_large_controls,
+        )
+    }
+
+    /// Saves only `GestureSign.rs.json` and syncs config to daemon (avoids full 4-file flush).
+    pub fn sync_config(&mut self) {
+        self.data_dir = AppConfig::resolve_data_dir(self.config.data_location);
+        let _ = self.config.save_atomic(&self.data_dir.join("GestureSign.rs.json"));
+        self.daemon.config = self.config.clone();
+        let _ = send_ipc_command(&IpcCommand::LoadConfiguration);
+        self.status_banner = Some("设置已保存".into());
+    }
+
+    /// Saves only `Gestures.gest` and syncs gestures to daemon.
+    pub fn sync_gestures(&mut self) {
+        self.data_dir = AppConfig::resolve_data_dir(self.config.data_location);
+        if let Ok(gest_json) = self.gestures.to_json_string() {
+            let _ = std::fs::create_dir_all(&self.data_dir);
+            let _ = std::fs::write(self.data_dir.join("Gestures.gest"), gest_json);
+        }
+        self.daemon.gestures = self.gestures.clone();
+        let _ = send_ipc_command(&IpcCommand::LoadGestures);
+    }
+
+    /// Saves only `Actions.gsa` and syncs application rules to daemon.
+    pub fn sync_apps(&mut self) {
+        self.data_dir = AppConfig::resolve_data_dir(self.config.data_location);
+        if let Ok(act_json) = self.apps.to_json_string() {
+            let _ = std::fs::create_dir_all(&self.data_dir);
+            let _ = std::fs::write(self.data_dir.join("Actions.gsa"), act_json);
+        }
+        self.daemon.apps = self.apps.clone();
+        let _ = send_ipc_command(&IpcCommand::LoadApplications);
+    }
+
+    /// Saves only `RadialMenus.json`.
+    pub fn sync_radial_menus(&mut self) {
+        self.data_dir = AppConfig::resolve_data_dir(self.config.data_location);
+        let _ = self
+            .radial_menus
+            .save_atomic(&self.data_dir.join("RadialMenus.json"));
+    }
+
+    /// Persists config, gestures, actions, and radial menus atomically and notifies the daemon.
+    pub fn persist_all(&mut self) {
+        self.sync_config();
+        self.sync_gestures();
+        self.sync_apps();
+        self.sync_radial_menus();
+        self.status_banner = Some("配置已保存并同步到后台引擎".into());
+    }
+
+    /// Saves the current pad drawing as a gesture template.
+    pub fn save_pad_as_gesture(&mut self) {
+        if self.pad_strokes.is_empty() {
+            self.status_banner = Some("请先在画板中绘制手势轨迹".into());
+            return;
+        }
+        let name = if self.draft_name.trim().is_empty() {
+            format!("自定义手势_{}", self.gestures.gestures().len() + 1)
+        } else {
+            self.draft_name.trim().to_string()
+        };
+        let gesture = Gesture {
+            name: name.clone(),
+            point_patterns: vec![PointPattern::new(self.pad_strokes.clone(), false)],
+        };
+        self.gestures.upsert_gesture(gesture);
+        self.pad_strokes.clear();
+        self.draft_name.clear();
+        self.sync_gestures();
+        self.status_banner = Some(format!("已保存手势模板「{name}」"));
+    }
+
+    /// Converts window-relative pointer coordinates to local coordinates inside the active pad.
+    #[must_use]
+    pub fn window_to_pad_point(&self, win_x: f32, win_y: f32) -> Point2 {
+        let (ox, oy, w, h) = self
+            .pad_bounds
+            .lock()
+            .map_or((0.0, 0.0, 310.0, 220.0), |g| *g);
+        let lx = (win_x - ox).clamp(0.0, w.max(1.0));
+        let ly = (win_y - oy).clamp(0.0, h.max(1.0));
+        Point2::new(lx.round() as i32, ly.round() as i32)
+    }
+
+    /// Finalizes `active_pad_stroke` into either a Gesture template preview or an Intent trace sample.
+    pub fn finish_active_pad_stroke(&mut self) {
+        let stroke = std::mem::take(&mut self.active_pad_stroke);
+        if stroke.is_empty() {
+            return;
+        }
+        match self.pad_mode {
+            PadMode::GestureTemplate => {
+                self.pad_strokes.push(stroke);
+                let m = self.gestures.match_capture(
+                    &self.pad_strokes,
+                    None,
+                    self.config.is_order_by_location,
+                    true,
+                    0,
+                );
+                self.pad_preview_match = m.gesture_name;
+            }
+            PadMode::IntentScroll | PadMode::IntentGesture => {
+                if stroke.len() >= 6 {
+                    let label = if self.pad_mode == PadMode::IntentScroll {
+                        IntentLabel::Scroll
+                    } else {
+                        IntentLabel::Gesture
+                    };
+                    let idx = self.intent_samples.len();
+                    let frames = stroke
+                        .iter()
+                        .enumerate()
+                        .map(|(f, p)| IntentFrame {
+                            milliseconds: (f as f64) * 16.0,
+                            points: vec![IntentPoint {
+                                contact: 1,
+                                x: f64::from(p.x),
+                                y: f64::from(p.y),
+                            }],
+                        })
+                        .collect();
+                    self.intent_samples.push(IntentSample {
+                        version: 1,
+                        id: format!("live{idx:028x}"),
+                        session: format!("live_{}", idx % 6),
+                        label,
+                        frames,
+                        previous_gap_ms: 800.0,
+                        candidate: None,
+                        prediction: None,
+                        blocked: false,
+                    });
+                    self.pad_strokes = vec![stroke];
+                    let label_zh = if label == IntentLabel::Scroll { "滚动" } else { "手势" };
+                    self.status_banner = Some(format!("已录制实时{label_zh}样本"));
+                }
+            }
+        }
+    }
+
+    /// Reloads persisted config, gestures, and applications from `data_dir` into UI and daemon.
+    pub fn reload_from_disk(&mut self) {
+        self.data_dir = AppConfig::resolve_data_dir(self.config.data_location);
+        if let Ok(cfg) = AppConfig::load_or_default(&self.data_dir.join("GestureSign.rs.json")) {
+            self.config = cfg;
+        }
+        let gp = self.data_dir.join("Gestures.gest");
+        if gp.exists()
+            && let Ok(gm) = GestureManager::load_from_file(&gp)
+        {
+            self.gestures = gm;
+        }
+        let ap = self.data_dir.join("Actions.gsa");
+        if ap.exists()
+            && let Ok(am) = ApplicationManager::load_from_file(&ap)
+        {
+            self.apps = am;
+        }
+        self.daemon.config = self.config.clone();
+        self.daemon.gestures = self.gestures.clone();
+        self.daemon.apps = self.apps.clone();
+    }
+
+    /// Switches active language and rebuilds [`Translator`].
+    pub fn set_language(&mut self, tag: &str) {
+        self.config.language = tag.to_string();
+        self.translator = Translator::for_locale(tag, self.locales_dir.as_deref());
+        self.sync_config();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gs_core::ThemeMode;
+
+    #[test]
+    fn ui_state_defaults_theme_and_empty_pad_guard() {
+        let mut state = UiState::load();
+        assert_eq!(NavTab::all().len(), 9);
+        assert!(state.gestures.gestures().len() >= 20);
+        assert!(state.apps.rules.len() >= 4);
+        assert!(!state.radial_menus.menus.is_empty());
+
+        // Mouse-first & Light theme defaults
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.theme_mode, ThemeMode::Light);
+        assert_eq!(cfg.mouse_gesture_button, gs_core::MouseButton::Right);
+        assert!(!cfg.tip_tap_enabled);
+        assert!(!cfg.edge_interactions_enabled);
+        assert!(!GsTheme::from_mode(ThemeMode::Light, false, false).is_dark);
+        assert!(!GsTheme::from_mode(ThemeMode::System, false, false).is_dark);
+
+        // Accessibility large controls & theme mode + strict >= 14px minimum typography check
+        for mode in [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light, ThemeMode::HighContrast] {
+            for large in [false, true] {
+                let t = GsTheme::from_mode(mode, false, large);
+                assert!(t.meta_px() >= 14.0);
+                assert!(t.body_px() >= 14.0);
+                assert!(t.subhead_px() >= t.body_px());
+                assert!(t.title_px() >= t.subhead_px());
+            }
+        }
+        state.config.theme_mode = ThemeMode::Dark;
+        state.config.accessibility_large_controls = true;
+        let dark_large = state.theme();
+        assert!(dark_large.is_dark && dark_large.large_controls);
+        state.config.accessibility_large_controls = false;
+        let dark_std = state.theme();
+        assert!(dark_std.is_dark && !dark_std.large_controls);
+
+        // Guard prevents persisting empty drawing pad
+        state.pad_strokes.clear();
+        state.save_pad_as_gesture();
+        assert_eq!(state.status_banner.as_deref(), Some("请先在画板中绘制手势轨迹"));
+
+        // Pad local coordinate mapping & clamping prevents off-screen offset bug
+        *state.pad_bounds.lock().unwrap() = (700.0, 200.0, 310.0, 220.0);
+        assert_eq!(state.window_to_pad_point(800.0, 300.0), Point2::new(100, 100));
+        assert_eq!(state.window_to_pad_point(200.0, 900.0), Point2::new(0, 220));
+
+        // Intent Scroll trace completion through unified finish_active_pad_stroke
+        state.pad_mode = PadMode::IntentScroll;
+        state.active_pad_stroke = (0..8).map(|i| Point2::new(50, i * 20)).collect();
+        state.finish_active_pad_stroke();
+        assert_eq!(state.intent_samples.len(), 1);
+        assert_eq!(state.intent_samples[0].label, IntentLabel::Scroll);
+    }
+
+    #[test]
+    fn ignored_presets_and_batch_process_disabling() {
+        use crate::pages::ignored_presets::{
+            PRESET_GROUPS, add_ignored_batch, add_ignored_from_input, parse_process_list,
+            preset_group_stats, remove_paused_ignored, set_ignored_enabled,
+        };
+        use gs_core::{ApplicationManager, WindowContext};
+
+        let mut apps = ApplicationManager::default();
+        let office = &PRESET_GROUPS[0];
+        assert_eq!(office.id, "Microsoft Office");
+
+        // Parse mixed delimiters, space-separated .exe, paths, missing .exe, and multi-word exe
+        let parsed = parse_process_list(
+            "WINWORD.EXE; excel, C:\\Apps\\powerpnt.exe | onenote.exe olk.exe\nLeague of Legends.exe, WINWORD",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "WINWORD.EXE",
+                "excel.exe",
+                "powerpnt.exe",
+                "onenote.exe",
+                "olk.exe",
+                "League of Legends.exe"
+            ]
+        );
+
+        // One-click preset group add & deduplication
+        let added = add_ignored_batch(&mut apps, office.id, office.processes);
+        assert_eq!(added, office.processes.len());
+        assert_eq!(add_ignored_batch(&mut apps, office.id, office.processes), 0);
+        assert_eq!(preset_group_stats(&apps, office), (office.processes.len(), office.processes.len()));
+        assert!(apps.is_window_ignored(&WindowContext {
+            executable: "EXCEL.EXE".into(),
+            ..Default::default()
+        }));
+
+        // Batch add custom list skips already-ignored WinWord and adds notepad++.exe
+        let custom_added = add_ignored_from_input(&mut apps, "自定义批量", "winword.exe; notepad++");
+        assert_eq!(custom_added, 1);
+
+        // Pause Office group, keep custom rule active, then clear paused
+        assert_eq!(set_ignored_enabled(&mut apps, "Microsoft Office", false), office.processes.len());
+        assert!(!apps.is_window_ignored(&WindowContext {
+            executable: "WINWORD.EXE".into(),
+            ..Default::default()
+        }));
+        assert!(apps.is_window_ignored(&WindowContext {
+            executable: "notepad++.exe".into(),
+            ..Default::default()
+        }));
+        assert_eq!(remove_paused_ignored(&mut apps), office.processes.len());
+        assert_eq!(preset_group_stats(&apps, office), (0, 0));
+    }
+}

@@ -1,0 +1,345 @@
+//! Windows-specific actuation (`SendInput`, CoreAudio COM, WMI brightness, ShellExecute).
+
+use gs_plugins::catalog::{
+    HotKeySettings, MouseActionKind, MouseActionSettings, RunCommandSettings, ScriptEngine,
+    VolumeMethod,
+};
+use gs_plugins::PluginKind;
+use std::os::windows::process::CommandExt;
+use std::process::Command;
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender};
+use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
+    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+    SetWindowPos, ShowWindow, WS_EX_TOPMOST,
+};
+use windows::core::{HSTRING, PCWSTR};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn key_input(vk: u16, up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+pub fn send_hotkey(settings: &HotKeySettings) -> Result<(), String> {
+    let mut mods = Vec::new();
+    if settings.windows {
+        mods.push(VK_LWIN.0);
+    }
+    if settings.control {
+        mods.push(VK_CONTROL.0);
+    }
+    if settings.shift {
+        mods.push(VK_SHIFT.0);
+    }
+    if settings.alt {
+        mods.push(VK_MENU.0);
+    }
+
+    let mut inputs = Vec::with_capacity((mods.len() + settings.key_codes.len()) * 2);
+    for &m in &mods {
+        inputs.push(key_input(m, false));
+    }
+    for &k in &settings.key_codes {
+        inputs.push(key_input(k, false));
+    }
+    for &k in settings.key_codes.iter().rev() {
+        inputs.push(key_input(k, true));
+    }
+    for &m in mods.iter().rev() {
+        inputs.push(key_input(m, true));
+    }
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    if sent == 0 {
+        Err("SendInput failed".into())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn send_unicode_text(text: &str) -> Result<(), String> {
+    let mut inputs = Vec::with_capacity(text.len() * 2);
+    for unit in text.encode_utf16() {
+        for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: unit,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+    }
+    if !inputs.is_empty() {
+        unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    }
+    Ok(())
+}
+
+pub fn send_mouse(settings: &MouseActionSettings, _point: (i32, i32)) -> Result<(), String> {
+    let mut inputs = Vec::new();
+    let make = |flags, data: u32| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    match settings.kind {
+        MouseActionKind::LeftClick => {
+            inputs.push(make(MOUSEEVENTF_LEFTDOWN, 0));
+            inputs.push(make(MOUSEEVENTF_LEFTUP, 0));
+        }
+        MouseActionKind::RightClick => {
+            inputs.push(make(MOUSEEVENTF_RIGHTDOWN, 0));
+            inputs.push(make(MOUSEEVENTF_RIGHTUP, 0));
+        }
+        MouseActionKind::MiddleClick => {
+            inputs.push(make(MOUSEEVENTF_MIDDLEDOWN, 0));
+            inputs.push(make(MOUSEEVENTF_MIDDLEUP, 0));
+        }
+        MouseActionKind::DoubleClick => {
+            for _ in 0..2 {
+                inputs.push(make(MOUSEEVENTF_LEFTDOWN, 0));
+                inputs.push(make(MOUSEEVENTF_LEFTUP, 0));
+            }
+        }
+        MouseActionKind::WheelUp => {
+            inputs.push(make(MOUSEEVENTF_WHEEL, settings.wheel_delta.unsigned_abs()));
+        }
+        MouseActionKind::WheelDown => {
+            inputs.push(make(
+                MOUSEEVENTF_WHEEL,
+                settings.wheel_delta.unsigned_abs().wrapping_neg(),
+            ));
+        }
+    }
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    Ok(())
+}
+
+pub fn shell_execute(path: &str, args: &str) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("Empty launch path".into());
+    }
+    let op = HSTRING::from("open");
+    let file = HSTRING::from(path);
+    let params = HSTRING::from(args);
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(op.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            if args.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(params.as_ptr())
+            },
+            PCWSTR::null(),
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        )
+    };
+    if (res.0 as isize) <= 32 {
+        Err(format!("ShellExecuteW failed ({})", res.0 as isize))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn run_script(settings: &RunCommandSettings) -> Result<(), String> {
+    if settings.command.trim().is_empty() {
+        return Err("Empty script command".into());
+    }
+    let mut cmd = match settings.engine {
+        ScriptEngine::PowerShell => {
+            let mut c = Command::new("powershell.exe");
+            c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &settings.command]);
+            c
+        }
+        ScriptEngine::Python => {
+            let mut c = Command::new("python.exe");
+            c.arg(&settings.command);
+            c
+        }
+        ScriptEngine::AutoHotkey => {
+            let mut c = Command::new("AutoHotkey.exe");
+            c.arg(&settings.command);
+            c
+        }
+        ScriptEngine::Batch | ScriptEngine::CommandLine => {
+            let mut c = Command::new("cmd.exe");
+            c.args(["/C", &settings.command]);
+            c
+        }
+    };
+    if !settings.arguments.trim().is_empty() {
+        cmd.args(settings.arguments.split_whitespace());
+    }
+    if settings.run_hidden {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("spawn script failed: {e}"))
+}
+
+pub fn adjust_volume(method: VolumeMethod, percent: i32) -> Result<(), String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .map_err(|e| format!("GetDefaultAudioEndpoint: {e}"))?;
+        let endpoint: IAudioEndpointVolume = device
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|e| format!("IAudioEndpointVolume: {e}"))?;
+
+        match method {
+            VolumeMethod::Mute => {
+                let muted = endpoint.GetMute().map_err(|e| e.to_string())?.as_bool();
+                endpoint.SetMute(!muted, std::ptr::null()).map_err(|e| e.to_string())?;
+            }
+            VolumeMethod::Set => {
+                let target = (percent.clamp(0, 100) as f32) / 100.0;
+                endpoint
+                    .SetMasterVolumeLevelScalar(target, std::ptr::null())
+                    .map_err(|e| e.to_string())?;
+            }
+            VolumeMethod::VolumeUp | VolumeMethod::VolumeDown => {
+                let cur = endpoint
+                    .GetMasterVolumeLevelScalar()
+                    .map_err(|e| e.to_string())?;
+                let delta = (percent.clamp(1, 100) as f32) / 100.0;
+                let next = if method == VolumeMethod::VolumeUp {
+                    (cur + delta).clamp(0.0, 1.0)
+                } else {
+                    (cur - delta).clamp(0.0, 1.0)
+                };
+                endpoint
+                    .SetMasterVolumeLevelScalar(next, std::ptr::null())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn adjust_brightness(method: i32, percent: i32) -> Result<(), String> {
+    let script = match method {
+        1 => format!(
+            "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods; $cur = (Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness).CurrentBrightness; $m.WmiSetBrightness(1, [Math]::Max(0, $cur - {percent}))"
+        ),
+        2 => format!(
+            "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods; $m.WmiSetBrightness(1, [Math]::Clamp({percent}, 0, 100))"
+        ),
+        _ => format!(
+            "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods; $cur = (Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness).CurrentBrightness; $m.WmiSetBrightness(1, [Math]::Min(100, $cur + {percent}))"
+        ),
+    };
+    Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("brightness command failed: {e}"))
+}
+
+pub fn send_media_vk(kind: PluginKind) -> Result<(), String> {
+    let vk = match kind {
+        PluginKind::MediaPlay => 0xFA,
+        PluginKind::MediaPause => 0x13,
+        PluginKind::MediaNext => 0xB0,
+        PluginKind::MediaPrevious => 0xB1,
+        PluginKind::MediaPlayPause => 0xB3,
+        PluginKind::MediaForward => 0xB0,
+        PluginKind::MediaBackward => 0xB1,
+        _ => return Ok(()),
+    };
+    send_hotkey(&HotKeySettings {
+        key_codes: vec![vk],
+        ..Default::default()
+    })
+}
+
+pub fn window_command(kind: PluginKind) -> Result<(), String> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return Ok(());
+    }
+    match kind {
+        PluginKind::Minimize => {
+            let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+        }
+        PluginKind::MaximizeRestore => {
+            let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+            let _ = unsafe { ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE }) };
+        }
+        PluginKind::ToggleWindowTopmost => {
+            let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+            let insert_after = if (ex_style & WS_EX_TOPMOST.0) != 0 {
+                HWND_NOTOPMOST
+            } else {
+                HWND_TOPMOST
+            };
+            let _ = unsafe {
+                SetWindowPos(hwnd, Some(insert_after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
+            };
+        }
+        PluginKind::NextApplication => {
+            return send_hotkey(&HotKeySettings {
+                alt: true,
+                key_codes: vec![0x09],
+                ..Default::default()
+            });
+        }
+        PluginKind::PreviousApplication => {
+            return send_hotkey(&HotKeySettings {
+                alt: true,
+                shift: true,
+                key_codes: vec![0x09],
+                ..Default::default()
+            });
+        }
+        PluginKind::ActivateWindow => {
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+        }
+        _ => {}
+    }
+    Ok(())
+}

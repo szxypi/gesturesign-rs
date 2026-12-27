@@ -1,0 +1,13 @@
+/target/
+/dist/
+/.cargo/
+/.agents/
+/.claude/
+/AGENTS.md
+/migration_infographic.html
+/migration_telemetry.json
+*.profraw
+*.profdata
+*.log
+.DS_Store
+Thumbs.db

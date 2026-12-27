@@ -1,0 +1,216 @@
+name: CI & Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check-and-test:
+    name: Clippy & Test (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GPUI dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            pkg-config \
+            libx11-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libvulkan-dev \
+            libasound2-dev \
+            clang \
+            libclang-dev \
+            cmake
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-check-linux"
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+  package-windows:
+    name: Build & Package Windows (x64)
+    needs: [check-and-test]
+    if: github.event_name != 'pull_request'
+    runs-on: windows-2022
+    env:
+      RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
+            VER="${VER:-2.0.0}"
+          fi
+          echo "RELEASE_VERSION=${VER}" >> "$GITHUB_ENV"
+          echo "Resolved release version: ${VER}"
+
+      - name: Setup MSVC x64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-win-x64"
+          env-vars: "CARGO_INCREMENTAL RUSTFLAGS"
+
+      - name: Build, Test & Package Windows (x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:RELEASE_VERSION
+
+          cargo build --release -p gs-ui --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Failed to build gs-ui" }
+
+          $appExe = "target/x86_64-pc-windows-msvc/release/gs-ui.exe"
+          $peBytes = [System.IO.File]::ReadAllBytes($appExe)
+          $peOffset = [System.BitConverter]::ToInt32($peBytes, 0x3C)
+          $subsystem = [System.BitConverter]::ToUInt16($peBytes, $peOffset + 24 + 68)
+          if ($subsystem -ne 2) {
+            throw "Expected Windows GUI subsystem (2) for gs-ui.exe, got $subsystem"
+          }
+          Write-Host "Verified gs-ui.exe PE Subsystem = $subsystem (IMAGE_SUBSYSTEM_WINDOWS_GUI)"
+
+          cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "Windows clippy failed" }
+
+          cargo build --release -p gs-installer --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Failed to build gs-installer" }
+
+          cargo test --release --workspace --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Windows release test suite failed" }
+
+          $setupBuilt = "target/x86_64-pc-windows-msvc/release/gesturesign-rs-setup.exe"
+          $setupBytes = [System.IO.File]::ReadAllBytes($setupBuilt)
+          $setupPeOffset = [System.BitConverter]::ToInt32($setupBytes, 0x3C)
+          $setupSubsys = [System.BitConverter]::ToUInt16($setupBytes, $setupPeOffset + 24 + 68)
+          if ($setupSubsys -ne 2) {
+            throw "Expected Windows GUI subsystem (2) for setup.exe, got $setupSubsys"
+          }
+          Write-Host "Verified gesturesign-rs-setup.exe PE Subsystem = $setupSubsys"
+
+          $smokeDir = Join-Path $env:RUNNER_TEMP "gesturesign-rs-smoke"
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          $installProc = Start-Process -FilePath $setupBuilt -ArgumentList @("--silent", "--install-dir", $smokeDir, "--no-shortcuts", "--no-registry") -Wait -PassThru
+          if ($installProc.ExitCode -ne 0) { throw "Installer silent install failed (exit code $($installProc.ExitCode))" }
+          if (-not (Test-Path (Join-Path $smokeDir "gs-ui.exe"))) {
+            throw "Installed gs-ui.exe missing in $smokeDir"
+          }
+          $uninstallProc = Start-Process -FilePath $setupBuilt -ArgumentList @("--uninstall", "--silent", "--install-dir", $smokeDir, "--no-shortcuts", "--no-registry") -Wait -PassThru
+          if ($uninstallProc.ExitCode -ne 0) { throw "Installer silent uninstall failed (exit code $($uninstallProc.ExitCode))" }
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+
+          $stage = Join-Path $env:RUNNER_TEMP "gesturesign-rs-portable"
+          $dist = Join-Path $PWD "dist"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
+          New-Item -ItemType Directory -Force -Path $stage, $dist | Out-Null
+
+          Copy-Item $appExe "$stage/gs-ui.exe"
+          Copy-Item "assets/images/icon.ico" "$stage/icon.ico"
+          Copy-Item "assets/locales" "$stage/assets/locales" -Recurse
+          Copy-Item "README.md" "$stage/README.md"
+
+          $setupOut = Join-Path $dist "gesturesign-rs-$ver-windows-x64-setup.exe"
+          $portableOut = Join-Path $dist "gesturesign-rs-$ver-windows-x64-portable.zip"
+          Copy-Item $setupBuilt $setupOut
+          Compress-Archive -Path "$stage\*" -DestinationPath $portableOut -Force
+
+          $sumsPath = Join-Path $dist "SHA256SUMS-windows-x64.txt"
+          Get-ChildItem -Path $dist -File | Where-Object { $_.Name -notlike "SHA256SUMS*" } | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Out-File -FilePath $sumsPath -Encoding ascii
+          Get-ChildItem -Path $dist
+
+      - name: Upload Windows package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gesturesign-rs-windows-x64
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: [package-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: gesturesign-rs-windows-x64
+          path: release-assets
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "GestureSign RS ${TAG}" \
+              --generate-notes
+          fi

@@ -1,0 +1,26 @@
+[package]
+name = "gs-installer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gesturesign-rs-setup"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+hex.workspace = true
+sha2.workspace = true
+zip.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+
+[build-dependencies]
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
