@@ -16,8 +16,9 @@ use crate::extract::{APP_EXE_NAME, ICON_FILE_NAME, UNINSTALL_EXE_NAME};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const UNINSTALL_REG_KEY: &str =
-    r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\GestureSignRS";
+const UNINSTALL_REG_KEY_WIN32: &str =
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\GestureSignRS";
+const IPC_PIPE_PATH: &str = r"\\.\pipe\GestureSignV2.Rust.IPC";
 
 fn system32_tool(rel: &str, fallback: &str) -> PathBuf {
     if cfg!(windows) {
@@ -32,6 +33,10 @@ fn system32_tool(rel: &str, fallback: &str) -> PathBuf {
 
 pub(crate) fn powershell_exe() -> PathBuf {
     system32_tool(r"WindowsPowerShell\v1.0\powershell.exe", "powershell.exe")
+}
+
+pub(crate) fn reg_exe() -> PathBuf {
+    system32_tool("reg.exe", "reg.exe")
 }
 
 pub(crate) fn taskkill_exe() -> PathBuf {
@@ -108,31 +113,41 @@ fn is_app_process_running() -> bool {
     stdout.contains(&APP_EXE_NAME.to_ascii_lowercase())
 }
 
+fn try_graceful_ipc_exit() {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    if let Ok(mut pipe) = OpenOptions::new().write(true).open(IPC_PIPE_PATH) {
+        let _ = pipe.write_all(br#""Exit""#);
+    }
+}
+
 pub fn stop_running_app() {
     if !cfg!(windows) || !is_app_process_running() {
         return;
     }
 
-    let mut cmd = Command::new(taskkill_exe());
-    cmd.args(["/IM", APP_EXE_NAME]);
-    apply_no_window(&mut cmd);
-    let _ = cmd.output();
-
-    let deadline = Instant::now() + Duration::from_millis(2000);
-    while Instant::now() < deadline {
+    // 1. Ask tray daemon cleanly via Named Pipe (~5ms, unhooks cleanly without ghost tray icon).
+    try_graceful_ipc_exit();
+    let grace_deadline = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < grace_deadline {
         if !is_app_process_running() {
             return;
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(60));
     }
 
+    // 2. Fallback: force-terminate hung instance immediately instead of waiting on hidden windows.
     let mut force_cmd = Command::new(taskkill_exe());
     force_cmd.args(["/F", "/IM", APP_EXE_NAME]);
     apply_no_window(&mut force_cmd);
-    if let Ok(out) = force_cmd.output()
-        && out.status.success()
-    {
-        thread::sleep(Duration::from_millis(250));
+    let _ = force_cmd.output();
+
+    let kill_deadline = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < kill_deadline {
+        if !is_app_process_running() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(60));
     }
 }
 
@@ -214,9 +229,36 @@ if (Test-Path -LiteralPath $menuDir) {
     run_powershell_checked(script, &[])
 }
 
+fn run_reg_add(name: &str, reg_type: &str, value: &str) -> Result<(), String> {
+    let mut cmd = Command::new(reg_exe());
+    cmd.args([
+        "ADD",
+        UNINSTALL_REG_KEY_WIN32,
+        "/v",
+        name,
+        "/t",
+        reg_type,
+        "/d",
+        value,
+        "/f",
+    ]);
+    apply_no_window(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to launch reg.exe: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    Err(format!("reg ADD {name} failed ({}): {detail}", out.status))
+}
+
 pub fn register_uninstall_entry(install_dir: &Path, estimated_kb: u64) -> Result<(), String> {
     let install_dir = absolutize_path(install_dir)?;
-    let dir_str = install_dir.to_string_lossy().into_owned();
+    let dir_str = install_dir
+        .to_string_lossy()
+        .trim_end_matches('\\')
+        .to_owned();
     let icon_str = install_dir
         .join(ICON_FILE_NAME)
         .to_string_lossy()
@@ -225,65 +267,72 @@ pub fn register_uninstall_entry(install_dir: &Path, estimated_kb: u64) -> Result
         .join(UNINSTALL_EXE_NAME)
         .to_string_lossy()
         .into_owned();
+    let uninstall_cmd = format!(r#""{uninst_exe}" --uninstall"#);
+    let quiet_cmd = format!(r#""{uninst_exe}" --uninstall --silent"#);
     let kb_str = estimated_kb.to_string();
 
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-$key = $env:GS_REG_KEY
-New-Item -Path $key -Force | Out-Null
-Set-ItemProperty -Path $key -Name 'DisplayName' -Value 'GestureSign RS'
-Set-ItemProperty -Path $key -Name 'DisplayVersion' -Value $env:GS_VER
-Set-ItemProperty -Path $key -Name 'Publisher' -Value 'GestureSign RS'
-Set-ItemProperty -Path $key -Name 'InstallLocation' -Value $env:GS_DIR
-Set-ItemProperty -Path $key -Name 'DisplayIcon' -Value $env:GS_ICON
-Set-ItemProperty -Path $key -Name 'UninstallString' -Value "`"$env:GS_UNINST`" --uninstall"
-Set-ItemProperty -Path $key -Name 'QuietUninstallString' -Value "`"$env:GS_UNINST`" --uninstall --silent"
-New-ItemProperty -Path $key -Name 'NoModify' -PropertyType DWord -Value 1 -Force | Out-Null
-New-ItemProperty -Path $key -Name 'NoRepair' -PropertyType DWord -Value 1 -Force | Out-Null
-New-ItemProperty -Path $key -Name 'EstimatedSize' -PropertyType DWord -Value ([int]$env:GS_KB) -Force | Out-Null
-"#;
-    run_powershell_checked(
-        script,
-        &[
-            ("GS_REG_KEY", UNINSTALL_REG_KEY),
-            ("GS_VER", env!("CARGO_PKG_VERSION")),
-            ("GS_DIR", &dir_str),
-            ("GS_ICON", &icon_str),
-            ("GS_UNINST", &uninst_exe),
-            ("GS_KB", &kb_str),
-        ],
-    )
+    run_reg_add("DisplayName", "REG_SZ", "GestureSign RS")?;
+    run_reg_add("DisplayVersion", "REG_SZ", env!("CARGO_PKG_VERSION"))?;
+    run_reg_add("Publisher", "REG_SZ", "GestureSign RS")?;
+    run_reg_add("InstallLocation", "REG_SZ", &dir_str)?;
+    run_reg_add("DisplayIcon", "REG_SZ", &icon_str)?;
+    run_reg_add("UninstallString", "REG_SZ", &uninstall_cmd)?;
+    run_reg_add("QuietUninstallString", "REG_SZ", &quiet_cmd)?;
+    run_reg_add("NoModify", "REG_DWORD", "1")?;
+    run_reg_add("NoRepair", "REG_DWORD", "1")?;
+    run_reg_add("EstimatedSize", "REG_DWORD", &kb_str)?;
+    Ok(())
 }
 
 pub fn remove_uninstall_entry() -> Result<(), String> {
-    let script = r#"
-if (Test-Path -LiteralPath $env:GS_REG_KEY) {
-    Remove-Item -LiteralPath $env:GS_REG_KEY -Recurse -Force
+    let mut query = Command::new(reg_exe());
+    query.args(["QUERY", UNINSTALL_REG_KEY_WIN32]);
+    apply_no_window(&mut query);
+    let Ok(q_out) = query.output() else {
+        return Ok(());
+    };
+    if !q_out.status.success() {
+        return Ok(());
+    }
+
+    let mut del = Command::new(reg_exe());
+    del.args(["DELETE", UNINSTALL_REG_KEY_WIN32, "/f"]);
+    apply_no_window(&mut del);
+    let out = del
+        .output()
+        .map_err(|e| format!("failed to launch reg.exe: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(format!("reg DELETE failed ({}): {detail}", out.status))
+    }
 }
-"#;
-    run_powershell_checked(script, &[("GS_REG_KEY", UNINSTALL_REG_KEY)])
+
+pub(crate) fn parse_reg_sz_value(stdout: &str) -> Option<PathBuf> {
+    for line in stdout.lines() {
+        if let Some((_, val)) = line.split_once("REG_SZ") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    None
 }
 
 pub fn query_registered_install_dir() -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
-    let script = r#"
-if (Test-Path -LiteralPath $env:GS_REG_KEY) {
-    $p = (Get-ItemProperty -LiteralPath $env:GS_REG_KEY -ErrorAction SilentlyContinue).InstallLocation
-    if ($p) { [Console]::Out.Write($p) }
-}
-"#;
-    let out = run_powershell(script, &[("GS_REG_KEY", UNINSTALL_REG_KEY)]).ok()?;
+    let mut cmd = Command::new(reg_exe());
+    cmd.args(["QUERY", UNINSTALL_REG_KEY_WIN32, "/v", "InstallLocation"]);
+    apply_no_window(&mut cmd);
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let val = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if val.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(val))
-    }
+    parse_reg_sz_value(&String::from_utf8_lossy(&out.stdout))
 }
 
 pub fn launch_installed_app(exe_path: &Path) -> Result<(), String> {
@@ -352,11 +401,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn self_delete_command_uses_hidden_powershell() {
+    fn self_delete_command_uses_hidden_powershell_and_reg_parser() {
         let cmd = build_self_delete_command(Path::new(r"C:\Apps\GestureSignRS"));
         let args: Vec<&str> = cmd.get_args().map(|a| a.to_str().expect("utf-8 arg")).collect();
         assert!(args.contains(&"-WindowStyle"));
         assert!(args.contains(&"-EncodedCommand"));
         assert!(!args.contains(&"-STA"));
+
+        let sample = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GestureSignRS\r\n    InstallLocation    REG_SZ    C:\\Users\\scott\\AppData\\Local\\GestureSignRS\r\n";
+        assert_eq!(
+            parse_reg_sz_value(sample),
+            Some(PathBuf::from(r"C:\Users\scott\AppData\Local\GestureSignRS"))
+        );
     }
 }

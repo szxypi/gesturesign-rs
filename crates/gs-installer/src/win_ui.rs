@@ -16,11 +16,13 @@ pub struct WizardOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallerStep {
     InstallWizard,
+    Installing,
     InstallDone {
         installed_dir: PathBuf,
         exe_path: PathBuf,
     },
     UninstallConfirm,
+    Uninstalling,
     UninstallDone {
         self_delete: bool,
         install_dir: PathBuf,
@@ -109,13 +111,18 @@ mod native_gpui {
         div, prelude::*, px, rgb, size,
     };
     use std::path::PathBuf;
+    use std::sync::Arc;
 
-    type InstallFn = Box<dyn FnMut(WizardOptions) -> Result<(PathBuf, PathBuf, bool), String>>;
-    type UninstallFn = Box<dyn FnMut() -> Result<bool, String>>;
+    type InstallFn =
+        Arc<dyn Fn(WizardOptions) -> Result<(PathBuf, PathBuf, bool), String> + Send + Sync>;
+    type UninstallFn = Arc<dyn Fn() -> Result<bool, String> + Send + Sync>;
 
     pub fn open_install_window(
         default_dir: PathBuf,
-        on_install: impl FnMut(WizardOptions) -> Result<(PathBuf, PathBuf, bool), String> + 'static,
+        on_install: impl Fn(WizardOptions) -> Result<(PathBuf, PathBuf, bool), String>
+            + Send
+            + Sync
+            + 'static,
     ) {
         let state = InstallerState::new_install(default_dir);
         let title = concat!("GestureSign RS ", env!("CARGO_PKG_VERSION"), " 安装向导");
@@ -124,18 +131,18 @@ mod native_gpui {
             580.0,
             470.0,
             state,
-            Some(Box::new(on_install)),
+            Some(Arc::new(on_install)),
             None,
         );
     }
 
     pub fn open_uninstall_window(
         install_dir: PathBuf,
-        on_uninstall: impl FnMut() -> Result<bool, String> + 'static,
+        on_uninstall: impl Fn() -> Result<bool, String> + Send + Sync + 'static,
     ) {
         let state = InstallerState::new_uninstall(install_dir);
         let title = concat!("GestureSign RS ", env!("CARGO_PKG_VERSION"), " 卸载");
-        launch_gpui_window(title, 500.0, 270.0, state, None, Some(Box::new(on_uninstall)));
+        launch_gpui_window(title, 500.0, 270.0, state, None, Some(Arc::new(on_uninstall)));
     }
 
     pub fn open_error_window(title: &str, message: &str) {
@@ -210,49 +217,83 @@ mod native_gpui {
 
     impl InstallerView {
         fn trigger_install(&mut self, cx: &mut Context<Self>) {
-            let Some(cb) = self.on_install.as_mut() else {
+            if matches!(
+                self.state.step,
+                InstallerStep::Installing | InstallerStep::Uninstalling
+            ) {
+                return;
+            }
+            let Some(cb) = self.on_install.clone() else {
                 return;
             };
             let opts = self.state.options();
-            match cb(opts) {
-                Ok((dir, exe_path, launched)) => {
-                    if launched {
-                        cx.quit();
-                        return;
+            self.state.inline_error = None;
+            self.state.editing_path = false;
+            self.state.step = InstallerStep::Installing;
+            cx.notify();
+
+            cx.spawn(async move |weak, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { cb(opts) })
+                    .await;
+                let _ = weak.update(cx, |view, cx| match res {
+                    Ok((dir, exe_path, launched)) => {
+                        if launched {
+                            cx.quit();
+                            return;
+                        }
+                        view.state.inline_error = None;
+                        view.state.step = InstallerStep::InstallDone {
+                            installed_dir: dir,
+                            exe_path,
+                        };
+                        cx.notify();
                     }
-                    self.state.inline_error = None;
-                    self.state.step = InstallerStep::InstallDone {
-                        installed_dir: dir,
-                        exe_path,
-                    };
-                    cx.notify();
-                }
-                Err(err) => {
-                    self.state.inline_error = Some(err);
-                    cx.notify();
-                }
-            }
+                    Err(err) => {
+                        view.state.step = InstallerStep::InstallWizard;
+                        view.state.inline_error = Some(err);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
 
         fn trigger_uninstall(&mut self, cx: &mut Context<Self>) {
-            let Some(cb) = self.on_uninstall.as_mut() else {
+            if matches!(
+                self.state.step,
+                InstallerStep::Installing | InstallerStep::Uninstalling
+            ) {
+                return;
+            }
+            let Some(cb) = self.on_uninstall.clone() else {
                 return;
             };
             let dir = PathBuf::from(&self.state.install_dir);
-            match cb() {
-                Ok(self_delete) => {
-                    self.state.inline_error = None;
-                    self.state.step = InstallerStep::UninstallDone {
-                        self_delete,
-                        install_dir: dir,
-                    };
-                    cx.notify();
-                }
-                Err(err) => {
-                    self.state.inline_error = Some(err);
-                    cx.notify();
-                }
-            }
+            self.state.inline_error = None;
+            self.state.step = InstallerStep::Uninstalling;
+            cx.notify();
+
+            cx.spawn(async move |weak, cx| {
+                let res = cx.background_executor().spawn(async move { cb() }).await;
+                let _ = weak.update(cx, |view, cx| match res {
+                    Ok(self_delete) => {
+                        view.state.inline_error = None;
+                        view.state.step = InstallerStep::UninstallDone {
+                            self_delete,
+                            install_dir: dir,
+                        };
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        view.state.step = InstallerStep::UninstallConfirm;
+                        view.state.inline_error = Some(err);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
 
         fn handle_key_down(
@@ -261,6 +302,12 @@ mod native_gpui {
             _window: &mut Window,
             cx: &mut Context<Self>,
         ) {
+            if matches!(
+                self.state.step,
+                InstallerStep::Installing | InstallerStep::Uninstalling
+            ) {
+                return;
+            }
             if ev.keystroke.key == "escape" {
                 cx.quit();
                 return;
@@ -561,6 +608,32 @@ mod native_gpui {
                     )
                     .into_any_element()
                 }
+                InstallerStep::Installing => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .text_size(px(20.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(text)
+                            .child(format!("正在安装 GestureSign RS {ver}…")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .text_color(muted)
+                            .child("正在释放程序文件、配置快捷方式并注册卸载信息，请稍候。"),
+                    )
+                    .child(
+                        div()
+                            .h(px(6.0))
+                            .w_full()
+                            .rounded(px(3.0))
+                            .bg(rgb(0xE5E9F0))
+                            .child(div().h_full().w(px(220.0)).rounded(px(3.0)).bg(accent)),
+                    )
+                    .into_any_element(),
                 InstallerStep::InstallDone {
                     installed_dir,
                     exe_path,
@@ -710,6 +783,24 @@ mod native_gpui {
                     )
                     .into_any_element()
                 }
+                InstallerStep::Uninstalling => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .text_size(px(19.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(text)
+                            .child(format!("正在卸载 GestureSign RS {ver}…")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .text_color(muted)
+                            .child("正在停止后台进程并清理快捷方式与安装文件，请稍候。"),
+                    )
+                    .into_any_element(),
                 InstallerStep::UninstallDone {
                     self_delete,
                     install_dir,
@@ -856,7 +947,10 @@ mod native_gpui {
 
 pub fn run_install_ui(
     default_dir: PathBuf,
-    on_install: impl FnMut(WizardOptions) -> Result<(PathBuf, PathBuf, bool), String> + 'static,
+    on_install: impl Fn(WizardOptions) -> Result<(PathBuf, PathBuf, bool), String>
+        + Send
+        + Sync
+        + 'static,
 ) {
     #[cfg(windows)]
     native_gpui::open_install_window(default_dir, on_install);
@@ -866,7 +960,7 @@ pub fn run_install_ui(
 
 pub fn run_uninstall_ui(
     install_dir: PathBuf,
-    on_uninstall: impl FnMut() -> Result<bool, String> + 'static,
+    on_uninstall: impl Fn() -> Result<bool, String> + Send + Sync + 'static,
 ) {
     #[cfg(windows)]
     native_gpui::open_uninstall_window(install_dir, on_uninstall);
@@ -898,5 +992,7 @@ mod tests {
 
         let un = InstallerState::new_uninstall(PathBuf::from(r"D:\Tools\GestureSignRS"));
         assert_eq!(un.step, InstallerStep::UninstallConfirm);
+        assert_ne!(InstallerStep::Installing, InstallerStep::InstallWizard);
+        assert_ne!(InstallerStep::Uninstalling, InstallerStep::UninstallConfirm);
     }
 }
