@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 const DEFAULT_MOUSE_GESTURES_JSON: &str = include_str!("../../../assets/defaults/MouseGestures.gest");
 const DEFAULT_GESTURES_JSON: &str = include_str!("../../../assets/defaults/Gestures.gest");
 const DEFAULT_ACTIONS_JSON: &str = include_str!("../../../assets/defaults/MouseActions.gsa");
-const CURRENT_DEFAULTS_VERSION: u32 = 1;
+const CURRENT_DEFAULTS_VERSION: u32 = 2;
 
 /// Primary navigation sections matching GestureSign V2 WinUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -158,44 +158,140 @@ fn default_mouse_first_gestures() -> GestureManager {
     merged
 }
 
-fn merge_v1_defaults(gestures: &mut GestureManager, apps: &mut ApplicationManager) -> (bool, bool) {
+fn is_degenerate_collinear_retrace(gesture: &Gesture) -> bool {
+    let Some(pat) = gesture.point_patterns.first() else {
+        return false;
+    };
+    let Some(stroke) = pat.points.first() else {
+        return false;
+    };
+    if stroke.len() < 3 {
+        return false;
+    }
+    let (mut min_x, mut max_x) = (i32::MAX, i32::MIN);
+    let (mut min_y, mut max_y) = (i32::MAX, i32::MIN);
+    for p in stroke {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    (max_x - min_x) == 0 || (max_y - min_y) == 0
+}
+
+fn merge_missing_mouse_gesture(
+    gestures: &mut GestureManager,
+    mouse_defs: &GestureManager,
+    name: &str,
+    replace_collinear: bool,
+) -> bool {
+    let existing = gestures.gestures().iter().find(|g| g.name == name);
+    let needs_update = match existing {
+        None => true,
+        Some(g) => replace_collinear && is_degenerate_collinear_retrace(g),
+    };
+    if needs_update && let Some(template) = mouse_defs.gestures().iter().find(|g| g.name == name) {
+        gestures.upsert_gesture(template.clone());
+        return true;
+    }
+    false
+}
+
+fn merge_pending_defaults(
+    gestures: &mut GestureManager,
+    apps: &mut ApplicationManager,
+    from_version: u32,
+) -> (bool, bool) {
     let mut gest_changed = false;
-    if !gestures.gestures().iter().any(|g| g.name == "左右滑")
-        && let Ok(mouse_defs) = GestureManager::from_json_str(DEFAULT_MOUSE_GESTURES_JSON)
-        && let Some(swipe) = mouse_defs.gestures().iter().find(|g| g.name == "左右滑")
-    {
-        gestures.upsert_gesture(swipe.clone());
-        gest_changed = true;
+    let mut apps_changed = false;
+    let mouse_defs = GestureManager::from_json_str(DEFAULT_MOUSE_GESTURES_JSON).ok();
+
+    if from_version < 1 {
+        if let Some(defs) = &mouse_defs {
+            for name in ["上下滑", "下上滑", "左右滑", "右左滑"] {
+                gest_changed |= merge_missing_mouse_gesture(gestures, defs, name, true);
+            }
+        }
+        if let Some(global) = apps.rules.iter_mut().find(|r| r.kind == AppTargetKind::Global) {
+            let already_bound = global
+                .actions
+                .iter()
+                .any(|a| a.name == "返回桌面 (Win+D)" || a.gesture_name == "左右滑");
+            if !already_bound {
+                global.actions.push(Action {
+                    name: "返回桌面 (Win+D)".into(),
+                    gesture_name: "左右滑".into(),
+                    condition: String::new(),
+                    is_enabled: true,
+                    activate_window: None,
+                    commands: vec![CommandSpec {
+                        name: "返回桌面 (Win+D)".into(),
+                        plugin_class: PluginKind::HotKey.legacy_class_name().into(),
+                        plugin_filename: "GestureSign.CorePlugins.dll".into(),
+                        command_settings:
+                            r#"{"Windows": true, "Control": false, "Shift": false, "Alt": false, "KeyCode": [68], "SendByKeybdEvent": false}"#
+                                .into(),
+                        is_enabled: true,
+                    }],
+                    continuous_gesture: None,
+                    ignored_devices: 0,
+                });
+                apps_changed = true;
+            }
+        }
     }
 
-    let mut apps_changed = false;
-    if let Some(global) = apps.rules.iter_mut().find(|r| r.kind == AppTargetKind::Global) {
-        let already_bound = global
-            .actions
-            .iter()
-            .any(|a| a.name == "返回桌面 (Win+D)" || a.gesture_name == "左右滑");
-        if !already_bound {
-            global.actions.push(Action {
-                name: "返回桌面 (Win+D)".into(),
-                gesture_name: "左右滑".into(),
-                condition: String::new(),
-                is_enabled: true,
-                activate_window: None,
-                commands: vec![CommandSpec {
-                    name: "返回桌面 (Win+D)".into(),
-                    plugin_class: PluginKind::HotKey.legacy_class_name().into(),
-                    plugin_filename: "GestureSign.CorePlugins.dll".into(),
-                    command_settings:
-                        r#"{"Windows": true, "Control": false, "Shift": false, "Alt": false, "KeyCode": [68], "SendByKeybdEvent": false}"#
-                            .into(),
+    if from_version < 2 {
+        if let Some(defs) = &mouse_defs {
+            gest_changed |= merge_missing_mouse_gesture(gestures, defs, "G形", false);
+        }
+        if let Some(global) = apps.rules.iter_mut().find(|r| r.kind == AppTargetKind::Global) {
+            let already_bound = global
+                .actions
+                .iter()
+                .any(|a| a.name == "打开或切换 Chrome 浏览器" || a.gesture_name == "G形");
+            if !already_bound {
+                global.actions.push(Action {
+                    name: "打开或切换 Chrome 浏览器".into(),
+                    gesture_name: "G形".into(),
+                    condition: String::new(),
                     is_enabled: true,
-                }],
-                continuous_gesture: None,
-                ignored_devices: 0,
-            });
+                    activate_window: None,
+                    commands: vec![CommandSpec {
+                        name: "打开或切换 Chrome 浏览器".into(),
+                        plugin_class: PluginKind::LaunchApp.legacy_class_name().into(),
+                        plugin_filename: "GestureSign.CorePlugins.dll".into(),
+                        command_settings:
+                            r#"{"Path": "chrome.exe", "Arguments": "", "ActivateIfRunning": true}"#
+                                .into(),
+                        is_enabled: true,
+                    }],
+                    continuous_gesture: None,
+                    ignored_devices: 0,
+                });
+                apps_changed = true;
+            }
+        }
+        let non_chrome_browsers = crate::pages::ignored_presets::other_browsers_preset();
+        if crate::pages::ignored_presets::add_ignored_batch(
+            apps,
+            non_chrome_browsers.id,
+            non_chrome_browsers.processes,
+        ) > 0
+        {
+            apps_changed = true;
+        }
+        let before_len = apps.rules.len();
+        apps.rules.retain(|r| {
+            !(r.kind == AppTargetKind::User
+                && r.name == "Edge / Firefox / Chromium 浏览器"
+                && r.match_string == "msedge.exe|firefox.exe|brave.exe|vivaldi.exe|opera.exe|arc.exe")
+        });
+        if apps.rules.len() != before_len {
             apps_changed = true;
         }
     }
+
     (gest_changed, apps_changed)
 }
 
@@ -230,7 +326,8 @@ impl UiState {
         };
 
         if (cfg_on_disk || apps_on_disk) && config.defaults_version < CURRENT_DEFAULTS_VERSION {
-            let (g_changed, a_changed) = merge_v1_defaults(&mut gestures, &mut apps);
+            let (g_changed, a_changed) =
+                merge_pending_defaults(&mut gestures, &mut apps, config.defaults_version);
             config.defaults_version = CURRENT_DEFAULTS_VERSION;
             if g_changed && gest_on_disk && let Ok(gj) = gestures.to_json_string() {
                 let _ = std::fs::write(&gestures_path, gj);
@@ -489,13 +586,34 @@ mod tests {
         assert_eq!(NavTab::all().len(), 9);
         assert!(state.gestures.gestures().len() >= 40);
         assert!(state.gestures.gestures().iter().any(|g| g.name == "L形" && g.point_patterns[0].points.len() == 1));
+        assert!(state.gestures.gestures().iter().any(|g| g.name == "G形" && g.point_patterns[0].points.len() == 1));
         assert!(state.apps.rules.iter().any(|r| r.name == "Google Chrome 浏览器"));
         assert!(state.apps.rules.iter().any(|r| {
             r.kind == AppTargetKind::Global
                 && r.actions
                     .iter()
                     .any(|a| a.name == "返回桌面 (Win+D)" && a.gesture_name == "左右滑")
+                && r.actions
+                    .iter()
+                    .any(|a| a.name == "打开或切换 Chrome 浏览器" && a.gesture_name == "G形")
         }));
+        assert!(!state.apps.is_window_ignored(&gs_core::WindowContext {
+            executable: "chrome.exe".into(),
+            ..Default::default()
+        }));
+        assert!(!state.apps.is_window_ignored(&gs_core::WindowContext {
+            executable: "msedgewebview2.exe".into(),
+            ..Default::default()
+        }));
+        for other_browser in ["msedge.exe", "firefox.exe", "360se.exe", "qqbrowser.exe", "opera.exe"] {
+            assert!(
+                state.apps.is_window_ignored(&gs_core::WindowContext {
+                    executable: other_browser.into(),
+                    ..Default::default()
+                }),
+                "{other_browser} should be excluded by default"
+            );
+        }
         assert!(!state.radial_menus.menus.is_empty());
 
         // Mouse-first & Light theme defaults
@@ -597,5 +715,48 @@ mod tests {
         }));
         assert_eq!(remove_paused_ignored(&mut apps), office.processes.len());
         assert_eq!(preset_group_stats(&apps, office), (0, 0));
+    }
+
+    #[test]
+    fn merge_defaults_upgrades_collinear_retrace_templates_and_keeps_custom_ones() {
+        let legacy_lr = Gesture {
+            name: "左右滑".into(),
+            point_patterns: vec![PointPattern::new(
+                vec![vec![Point2::new(200, 100), Point2::new(20, 100), Point2::new(200, 100)]],
+                false,
+            )],
+        };
+        let custom_rl = Gesture {
+            name: "右左滑".into(),
+            point_patterns: vec![PointPattern::new(
+                vec![vec![Point2::new(20, 100), Point2::new(200, 140), Point2::new(20, 180)]],
+                false,
+            )],
+        };
+        let mut gm = GestureManager::new(vec![legacy_lr, custom_rl]);
+        let mut am = ApplicationManager::default();
+        let (gest_changed, apps_changed) = merge_pending_defaults(&mut gm, &mut am, 0);
+        assert!(gest_changed);
+        assert!(apps_changed);
+
+        let upgraded_lr = gm.gestures().iter().find(|g| g.name == "左右滑").unwrap();
+        assert!(!is_degenerate_collinear_retrace(upgraded_lr));
+
+        let preserved_rl = gm.gestures().iter().find(|g| g.name == "右左滑").unwrap();
+        assert_eq!(preserved_rl.point_patterns[0].points[0].last(), Some(&Point2::new(20, 180)));
+
+        assert!(gm.gestures().iter().any(|g| g.name == "G形"));
+        assert!(!am.is_window_ignored(&gs_core::WindowContext {
+            executable: "chrome.exe".into(),
+            ..Default::default()
+        }));
+        assert!(am.is_window_ignored(&gs_core::WindowContext {
+            executable: "msedge.exe".into(),
+            ..Default::default()
+        }));
+        assert!(am.is_window_ignored(&gs_core::WindowContext {
+            executable: "firefox.exe".into(),
+            ..Default::default()
+        }));
     }
 }

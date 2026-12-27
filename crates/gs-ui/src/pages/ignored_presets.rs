@@ -13,6 +13,9 @@ pub struct SoftwarePresetGroup {
     pub processes: &'static [(&'static str, &'static str)],
 }
 
+/// Group ID for the built-in non-Chrome browser exclusion preset group.
+pub const OTHER_BROWSERS_GROUP_ID: &str = "其他浏览器 (除 Chrome 外)";
+
 /// Built-in common software groups shown in the Ignored Applications view.
 pub const PRESET_GROUPS: &[SoftwarePresetGroup] = &[
     SoftwarePresetGroup {
@@ -68,7 +71,41 @@ pub const PRESET_GROUPS: &[SoftwarePresetGroup] = &[
             ("RustDesk 远程桌面", "rustdesk.exe"),
         ],
     },
+    SoftwarePresetGroup {
+        id: OTHER_BROWSERS_GROUP_ID,
+        description: "默认排除除 Chrome 外自带鼠标手势的浏览器 (Edge / Firefox / 360 / QQ / Opera 等)",
+        processes: &[
+            ("Microsoft Edge", "msedge.exe"),
+            ("Mozilla Firefox", "firefox.exe"),
+            ("Opera 浏览器", "opera.exe"),
+            ("Vivaldi 浏览器", "vivaldi.exe"),
+            ("Brave 浏览器", "brave.exe"),
+            ("Arc 浏览器", "arc.exe"),
+            ("360 安全浏览器", "360se.exe"),
+            ("360 极速浏览器", "360chrome.exe"),
+            ("360 极速浏览器 X", "360chromex.exe"),
+            ("QQ 浏览器", "qqbrowser.exe"),
+            ("搜狗高速浏览器", "sogouexplorer.exe"),
+            ("夸克浏览器", "quark.exe"),
+            ("UC 浏览器", "ucbrowser.exe"),
+            ("猎豹浏览器", "liebao.exe"),
+            ("傲游浏览器", "maxthon.exe"),
+            ("百分浏览器", "centbrowser.exe"),
+            ("2345 加速浏览器", "2345explorer.exe"),
+            ("星愿浏览器", "twinkstar.exe"),
+            ("Internet Explorer", "iexplore.exe"),
+        ],
+    },
 ];
+
+/// Returns the built-in preset group containing all excluded non-Chrome browsers.
+#[must_use]
+pub fn other_browsers_preset() -> &'static SoftwarePresetGroup {
+    PRESET_GROUPS
+        .iter()
+        .find(|g| g.id == OTHER_BROWSERS_GROUP_ID)
+        .expect("other browsers preset group must exist")
+}
 
 /// Normalizes a user-supplied executable token (`winword` -> `winword.exe`).
 #[must_use]

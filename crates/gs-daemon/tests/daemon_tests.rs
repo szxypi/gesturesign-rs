@@ -186,6 +186,7 @@ struct RecordingActuator {
     hotkey_count: AtomicUsize,
     hotkeys: std::sync::Mutex<Vec<HotKeySettings>>,
     focus_points: std::sync::Mutex<Vec<(i32, i32)>>,
+    activated_apps: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 impl Default for RecordingActuator {
@@ -195,6 +196,7 @@ impl Default for RecordingActuator {
             hotkey_count: AtomicUsize::new(0),
             hotkeys: std::sync::Mutex::new(Vec::new()),
             focus_points: std::sync::Mutex::new(Vec::new()),
+            activated_apps: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -208,6 +210,13 @@ impl PlatformActuator for RecordingActuator {
     fn send_text(&self, _: &str) -> Result<(), String> { Ok(()) }
     fn send_mouse(&self, _: &MouseActionSettings, _: (i32, i32)) -> Result<(), String> { Ok(()) }
     fn launch_path(&self, _: &str, _: &str) -> Result<(), String> { Ok(()) }
+    fn activate_or_launch(&self, path: &str, args: &str) -> Result<(), String> {
+        self.activated_apps
+            .lock()
+            .unwrap()
+            .push((path.to_owned(), args.to_owned()));
+        Ok(())
+    }
     fn run_script(&self, _: &RunCommandSettings) -> Result<(), String> { Ok(()) }
     fn open_default_browser(&self) -> Result<(), String> { Ok(()) }
     fn adjust_volume(&self, _: VolumeMethod, _: i32) -> Result<(), String> { Ok(()) }
@@ -332,7 +341,7 @@ fn chrome_mouse_gestures_wheel_tab_switch_rocker_and_template_accuracy() {
     let am = gs_core::ApplicationManager::load_from_file(&root.join("assets/defaults/MouseActions.gsa"))
         .expect("load MouseActions.gsa");
 
-    assert_eq!(gm.gestures().len(), 18);
+    assert_eq!(gm.gestures().len(), 19);
 
     // Every single mouse gesture template must self-match without ambiguity
     let mut verifier = gm.clone();
@@ -367,8 +376,26 @@ fn chrome_mouse_gestures_wheel_tab_switch_rocker_and_template_accuracy() {
     assert!(!gs_daemon::is_browser_executable(&office_webview.executable));
     // Office WebView2 falls back to Global rule instead of browser close-tab
     assert_eq!(am.find_action(&office_webview, "L形").map(|a| a.name.as_str()), Some("复制 (Ctrl+C)"));
-    // Show Desktop (Win+D) resolves globally inside Chrome and non-browser windows
+    // Show Desktop (Win+D) & Open/Activate Chrome (G形) resolve globally
     assert_eq!(am.find_action(&chrome, "左右滑").map(|a| a.name.as_str()), Some("返回桌面 (Win+D)"));
+    assert_eq!(
+        am.find_action(&office_webview, "G形").map(|a| a.name.as_str()),
+        Some("打开或切换 Chrome 浏览器")
+    );
+
+    // Other browsers with built-in mouse gestures are excluded while Chrome & WebView2 stay active
+    for other_exe in ["msedge.exe", "firefox.exe", "360se.exe", "qqbrowser.exe", "opera.exe"] {
+        let other = WindowContext {
+            executable: other_exe.into(),
+            class_name: "Chrome_WidgetWin_1".into(),
+            title: "Other Browser".into(),
+            is_fullscreen: false,
+        };
+        assert!(
+            am.is_window_ignored(&other),
+            "{other_exe} must be excluded by default in MouseActions.gsa"
+        );
+    }
 
     let swipe_lr = gm
         .gestures()
@@ -378,17 +405,44 @@ fn chrome_mouse_gestures_wheel_tab_switch_rocker_and_template_accuracy() {
         .point_patterns[0]
         .points
         .clone();
+    let g_shape = gm
+        .gestures()
+        .iter()
+        .find(|g| g.name == "G形")
+        .unwrap()
+        .point_patterns[0]
+        .points
+        .clone();
 
     let mut daemon = DaemonState::new(AppConfig::default(), gm, am);
     let act = RecordingActuator::default();
     let pt = Point2::new(640, 420);
 
-    // Chrome wheel up -> Ctrl+Shift+Tab; wheel down -> Ctrl+Tab; 左右滑 -> Win+D
+    // Non-Chrome browsers are ignored for strokes, wheel-tab, and rocker-back so native gestures run
+    let edge = WindowContext {
+        executable: "msedge.exe".into(),
+        class_name: "Chrome_WidgetWin_1".into(),
+        title: "Microsoft Edge".into(),
+        is_fullscreen: false,
+    };
+    let edge_outcome = daemon.process_completed_strokes(&swipe_lr, &edge, None, 50, &act);
+    assert!(edge_outcome.suppressed_reason.as_deref().unwrap().starts_with("IgnoredApp:"));
+    assert!(daemon.execute_mouse_wheel_step(true, &edge, pt, 60, &act).is_none());
+    assert!(daemon.execute_mouse_rocker_back(&edge, pt, 70, &act).is_none());
+
+    // Chrome wheel up -> Ctrl+Shift+Tab; wheel down -> Ctrl+Tab; 左右滑 -> Win+D; G形 -> Chrome
     assert!(daemon.execute_mouse_wheel_step(true, &chrome, pt, 100, &act).is_some());
     assert!(daemon.execute_mouse_wheel_step(false, &chrome, pt, 200, &act).is_some());
     assert!(daemon.execute_mouse_rocker_back(&chrome, pt, 300, &act).is_some());
     let desk = daemon.process_completed_strokes(&swipe_lr, &chrome, None, 400, &act);
     assert_eq!(desk.action_name.as_deref(), Some("返回桌面 (Win+D)"));
+    let chrome_open = daemon.process_completed_strokes(&g_shape, &office_webview, None, 500, &act);
+    assert_eq!(chrome_open.action_name.as_deref(), Some("打开或切换 Chrome 浏览器"));
+
+    assert_eq!(
+        act.activated_apps.lock().unwrap().as_slice(),
+        &[("chrome.exe".to_owned(), String::new())]
+    );
 
     let hks = act.hotkeys.lock().unwrap();
     assert_eq!(hks.len(), 4);
@@ -400,4 +454,45 @@ fn chrome_mouse_gestures_wheel_tab_switch_rocker_and_template_accuracy() {
         act.focus_points.lock().unwrap().as_slice(),
         &[(640, 420), (640, 420), (640, 420), (200, 100)]
     );
+}
+
+#[test]
+fn bidirectional_retrace_templates_remain_distinct_from_single_swipes() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let gm = gs_core::GestureManager::load_from_file(&root.join("assets/defaults/MouseGestures.gest"))
+        .expect("load MouseGestures.gest");
+    let am = gs_core::ApplicationManager::load_from_file(&root.join("assets/defaults/MouseActions.gsa"))
+        .expect("load MouseActions.gsa");
+
+    // Visual thumbnail separation: 左右滑 / 右左滑 / 上下滑 / 下上滑 must NOT collapse to 0-width lines
+    for name in ["左右滑", "右左滑", "上下滑", "下上滑"] {
+        let g = gm.gestures().iter().find(|g| g.name == name).unwrap();
+        let pts = &g.point_patterns[0].points[0];
+        let (min_x, max_x) = pts.iter().fold((i32::MAX, i32::MIN), |(lo, hi), p| (lo.min(p.x), hi.max(p.x)));
+        let (min_y, max_y) = pts.iter().fold((i32::MAX, i32::MIN), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)));
+        assert!(max_x - min_x > 0 && max_y - min_y > 0, "{name} must have non-zero 2D extent for distinct preview");
+    }
+
+    // Recognition accuracy inside Global window (notepad.exe):
+    // - Straight left swipe -> 上一个窗口 (左滑)
+    // - Straight flat left-then-right swipe -> 返回桌面 (Win+D) (左右滑), NEVER 上一个窗口
+    let notepad = WindowContext {
+        executable: "notepad.exe".into(),
+        class_name: "Notepad".into(),
+        title: "Untitled".into(),
+        is_fullscreen: false,
+    };
+    let mut daemon = DaemonState::new(AppConfig::default(), gm, am);
+    let act = CountingActuator(AtomicUsize::new(0));
+
+    let flat_left: Vec<Vec<Point2>> = vec![(0..=10).map(|i| Point2::new(300 - i * 24, 100)).collect()];
+    let prev = daemon.process_completed_strokes(&flat_left, &notepad, None, 100, &act);
+    assert_eq!(prev.gesture_name.as_deref(), Some("左滑"));
+    assert_eq!(prev.action_name.as_deref(), Some("上一个窗口"));
+
+    let mut flat_left_right: Vec<Point2> = (0..=10).map(|i| Point2::new(300 - i * 24, 100)).collect();
+    flat_left_right.extend((1..=10).map(|i| Point2::new(60 + i * 24, 100)));
+    let desktop = daemon.process_completed_strokes(&[flat_left_right], &notepad, None, 200, &act);
+    assert_eq!(desktop.gesture_name.as_deref(), Some("左右滑"));
+    assert_eq!(desktop.action_name.as_deref(), Some("返回桌面 (Win+D)"));
 }

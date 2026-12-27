@@ -180,7 +180,7 @@ impl Default for AppConfig {
             intent_ai_veto: false,
             quick_actions_hotkey: default_quick_hotkey(),
             run_at_startup: false,
-            defaults_version: 1,
+            defaults_version: 2,
         }
     }
 }

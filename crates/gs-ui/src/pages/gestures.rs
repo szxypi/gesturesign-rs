@@ -103,7 +103,8 @@ pub fn render(shell: &GestureSignShell, cx: &mut Context<GestureSignShell>) -> A
     let stroke_w = state.config.visual_feedback_width.clamp(2.0, 14.0);
 
     let recorder = card(theme)
-        .w(px(360.0))
+        .w_full()
+        .max_w(px(360.0))
         .flex_shrink_0()
         .flex()
         .flex_col()
@@ -118,7 +119,7 @@ pub fn render(shell: &GestureSignShell, cx: &mut Context<GestureSignShell>) -> A
         .child(
             div()
                 .id("gesture-draw-pad")
-                .w(px(326.0))
+                .w_full()
                 .h(px(230.0))
                 .rounded(px(10.0))
                 .bg(theme.surface)
@@ -292,7 +293,7 @@ pub fn render(shell: &GestureSignShell, cx: &mut Context<GestureSignShell>) -> A
                 .flex_wrap()
                 .items_start()
                 .gap(px(12.0))
-                .child(card(theme).flex_1().min_w(px(320.0)).overflow_hidden().child(grid))
+                .child(card(theme).flex_1().min_w(px(240.0)).overflow_hidden().child(grid))
                 .child(recorder),
         )
         .into_any_element()

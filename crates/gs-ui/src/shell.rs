@@ -5,14 +5,28 @@ use crate::pages::common::{action_btn, badge};
 use crate::state::{ActiveTextInput, NavTab, UiState};
 use crate::widgets::icons::{IconKind, render_icon};
 use crate::widgets::pie_overlay::render_pie_widget;
-use gpui::{AnyElement, Context, FocusHandle, Focusable, KeyDownEvent, Render, Window, div, prelude::*, px};
+use crate::theme::GsTheme;
+use gpui::{
+    AnyElement, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, PaintQuad, Pixels, Render, ScrollHandle, Window, canvas, div, point,
+    prelude::*, px, size,
+};
 use gs_win32::is_xbox_fullscreen_active;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveScrollbar {
+    Sidebar,
+    Content,
+}
 
 /// Top-level GPUI window root entity.
 pub struct GestureSignShell {
     /// Complete mutable application & daemon state.
     pub state: UiState,
     focus_handle: FocusHandle,
+    nav_scroll: ScrollHandle,
+    content_scroll: ScrollHandle,
+    dragging_scroll: Option<ActiveScrollbar>,
 }
 
 impl GestureSignShell {
@@ -22,7 +36,113 @@ impl GestureSignShell {
         Self {
             state,
             focus_handle: cx.focus_handle(),
+            nav_scroll: ScrollHandle::new(),
+            content_scroll: ScrollHandle::new(),
+            dragging_scroll: None,
         }
+    }
+
+    fn scroll_handle_for(&self, which: ActiveScrollbar) -> &ScrollHandle {
+        match which {
+            ActiveScrollbar::Sidebar => &self.nav_scroll,
+            ActiveScrollbar::Content => &self.content_scroll,
+        }
+    }
+
+    fn scroll_from_pointer(&self, which: ActiveScrollbar, window_y: f32) {
+        let handle = self.scroll_handle_for(which);
+        let bounds = handle.bounds();
+        let max_scroll = f32::from(handle.max_offset().y);
+        let track_top = f32::from(bounds.origin.y) + 6.0;
+        let track_h = (f32::from(bounds.size.height) - 12.0).max(1.0);
+        if max_scroll <= 0.5 || track_h <= 1.0 {
+            return;
+        }
+        let ratio = ((window_y - track_top) / track_h).clamp(0.0, 1.0);
+        let cur_x = handle.offset().x;
+        handle.set_offset(point(cur_x, px(-(ratio * max_scroll))));
+    }
+
+    fn render_vertical_scrollbar(
+        &self,
+        id: &'static str,
+        which: ActiveScrollbar,
+        theme: GsTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let handle = self.scroll_handle_for(which).clone();
+        let active_drag = self.dragging_scroll == Some(which);
+        let thumb_color = if active_drag {
+            theme.accent
+        } else {
+            gpui::Rgba {
+                a: 0.42,
+                ..theme.muted
+            }
+        };
+        let track_color = gpui::Rgba {
+            a: 0.08,
+            ..theme.muted
+        };
+
+        div()
+            .id(id)
+            .absolute()
+            .top(px(6.0))
+            .bottom(px(6.0))
+            .right(px(3.0))
+            .w(px(10.0))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.dragging_scroll = Some(which);
+                    this.scroll_from_pointer(which, f32::from(ev.position.y));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                canvas(
+                    move |_bounds, _window, _cx| {},
+                    move |bounds: Bounds<Pixels>, _, window, _cx| {
+                        let max_scroll = f32::from(handle.max_offset().y);
+                        let viewport_h = f32::from(handle.bounds().size.height);
+                        let track_h = f32::from(bounds.size.height);
+                        if max_scroll <= 1.0 || viewport_h <= 1.0 || track_h <= 4.0 {
+                            return;
+                        }
+                        let total_h = viewport_h + max_scroll;
+                        let thumb_h = ((viewport_h / total_h) * track_h).clamp(28.0, track_h);
+                        let scrolled = (-f32::from(handle.offset().y)).clamp(0.0, max_scroll);
+                        let thumb_travel = (track_h - thumb_h).max(0.0);
+                        let thumb_y =
+                            f32::from(bounds.origin.y) + (scrolled / max_scroll) * thumb_travel;
+                        let track_x = f32::from(bounds.origin.x) + 2.0;
+                        let bar_w = (f32::from(bounds.size.width) - 4.0).max(4.0);
+
+                        let track_bounds = Bounds::new(
+                            point(px(track_x), bounds.origin.y),
+                            size(px(bar_w), bounds.size.height),
+                        );
+                        window.paint_quad(PaintQuad {
+                            corner_radii: px(bar_w * 0.5).into(),
+                            ..gpui::fill(track_bounds, track_color)
+                        });
+
+                        let thumb_bounds = Bounds::new(
+                            point(px(track_x), px(thumb_y)),
+                            size(px(bar_w), px(thumb_h)),
+                        );
+                        window.paint_quad(PaintQuad {
+                            corner_radii: px(bar_w * 0.5).into(),
+                            ..gpui::fill(thumb_bounds, thumb_color)
+                        });
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element()
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -81,17 +201,16 @@ impl Render for GestureSignShell {
 
         let mut nav_col = div()
             .id("sidebar-nav")
-            .w(px(216.0))
-            .flex_shrink_0()
+            .w_full()
             .h_full()
+            .min_h(px(0.0))
             .p(px(12.0))
-            .bg(theme.surface)
-            .border_r_1()
-            .border_color(theme.border)
+            .pr(px(16.0))
             .flex()
             .flex_col()
             .gap(px(5.0))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&self.nav_scroll);
 
         for (idx, &(tab, label_text, _)) in NavTab::all().iter().enumerate() {
             let active = self.state.active_tab == tab;
@@ -110,6 +229,7 @@ impl Render for GestureSignShell {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.active_tab = tab;
                         this.state.active_input = None;
+                        this.content_scroll.set_offset(point(px(0.0), px(0.0)));
                         cx.notify();
                     }))
                     .flex()
@@ -127,6 +247,18 @@ impl Render for GestureSignShell {
             );
         }
 
+        let nav_panel = div()
+            .w(px(216.0))
+            .flex_shrink_0()
+            .h_full()
+            .min_h(px(0.0))
+            .bg(theme.surface)
+            .border_r_1()
+            .border_color(theme.border)
+            .relative()
+            .child(nav_col)
+            .child(self.render_vertical_scrollbar("nav-scrollbar", ActiveScrollbar::Sidebar, theme, cx));
+
         let page_body: AnyElement = match self.state.active_tab {
             NavTab::Actions => pages::actions::render(self, cx),
             NavTab::Ignored => pages::ignored::render(self, cx),
@@ -141,34 +273,45 @@ impl Render for GestureSignShell {
 
         let content_scroll = div()
             .id("main-content-scroll")
+            .w_full()
+            .h_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .p(px(20.0))
+            .pr(px(24.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.content_scroll)
+            .child(page_body);
+
+        let content_panel = div()
             .flex_1()
             .min_w(px(0.0))
+            .min_h(px(0.0))
             .h_full()
-            .p(px(20.0))
-            .overflow_y_scroll()
-            .overflow_hidden()
-            .child(page_body);
+            .relative()
+            .child(content_scroll)
+            .child(self.render_vertical_scrollbar("content-scrollbar", ActiveScrollbar::Content, theme, cx));
 
         let body_row = if theme.is_rtl {
             div()
                 .flex_1()
                 .min_h(px(0.0))
                 .flex()
-                .child(content_scroll)
-                .child(nav_col)
+                .child(content_panel)
+                .child(nav_panel)
         } else {
             div()
                 .flex_1()
                 .min_h(px(0.0))
                 .flex()
-                .child(nav_col)
-                .child(content_scroll)
+                .child(nav_panel)
+                .child(content_panel)
         };
 
         let mut search_box = div()
             .id("global-search-box")
             .flex_1()
-            .min_w(px(160.0))
+            .min_w(px(120.0))
             .max_w(px(340.0))
             .px(px(14.0))
             .py(px(7.0))
@@ -229,12 +372,14 @@ impl Render for GestureSignShell {
         }
 
         let title_bar = div()
-            .h(px(60.0))
+            .min_h(px(60.0))
             .px(px(18.0))
+            .py(px(8.0))
             .bg(theme.surface)
             .border_b_1()
             .border_color(theme.border)
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(12.0))
@@ -286,11 +431,28 @@ impl Render for GestureSignShell {
             .id("shell-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some(which) = this.dragging_scroll {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.dragging_scroll = None;
+                    } else {
+                        this.scroll_from_pointer(which, f32::from(ev.position.y));
+                    }
+                    cx.notify();
+                }
+            }))
             .on_mouse_up(
-                gpui::MouseButton::Left,
+                MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    let mut changed = false;
+                    if this.dragging_scroll.take().is_some() {
+                        changed = true;
+                    }
                     if !this.state.active_pad_stroke.is_empty() {
                         this.state.finish_active_pad_stroke();
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),

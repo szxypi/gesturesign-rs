@@ -295,13 +295,13 @@ pub fn render(shell: &GestureSignShell, cx: &mut Context<GestureSignShell>) -> A
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(300.0))
+                        .min_w(px(240.0))
                         .flex()
                         .flex_wrap()
                         .items_start()
                         .gap(px(14.0))
-                        .child(card(theme).flex_1().min_w(px(280.0)).overflow_hidden().child(action_list))
-                        .child(card(theme).flex_1().min_w(px(280.0)).overflow_hidden().child(detail_panel)),
+                        .child(card(theme).flex_1().min_w(px(240.0)).overflow_hidden().child(action_list))
+                        .child(card(theme).flex_1().min_w(px(240.0)).overflow_hidden().child(detail_panel)),
                 ),
         )
         .into_any_element()

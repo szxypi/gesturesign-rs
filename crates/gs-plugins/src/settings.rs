@@ -161,6 +161,9 @@ pub struct LaunchAppSettings {
     /// Optional arguments.
     #[serde(rename = "Arguments", default)]
     pub arguments: String,
+    /// Activate an already-running visible top-level window of this executable instead of spawning a duplicate.
+    #[serde(rename = "ActivateIfRunning", default)]
+    pub activate_if_running: bool,
 }
 
 /// Mouse action operations.

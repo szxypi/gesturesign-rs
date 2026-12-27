@@ -82,7 +82,7 @@ pub fn paint_normalized_strokes(
         return;
     }
 
-    let pad = 12.0_f32;
+    let pad = 10.0_f32;
     let avail_w = (f32::from(bounds.size.width) - pad * 2.0).max(8.0);
     let avail_h = (f32::from(bounds.size.height) - pad * 2.0).max(8.0);
     let src_w = (max_x - min_x).max(1.0);
@@ -127,11 +127,40 @@ pub fn paint_normalized_strokes(
             }
             // Start marker dot
             let s = map_pt(stroke[0]);
-            let r = px((line_width * 1.1).max(3.5));
+            let r = px((line_width * 1.1).max(3.2));
             window.paint_quad(gpui::fill(
                 Bounds::new(point(s.x - r, s.y - r), gpui::size(r * 2.0, r * 2.0)),
                 color,
             ));
+            // End directional arrowhead so direction & U-turns remain visually unmistakable
+            let end_p = map_pt(stroke[stroke.len() - 1]);
+            if let Some(prev_raw) = stroke[..stroke.len() - 1]
+                .iter()
+                .rev()
+                .find(|p| p.x != stroke[stroke.len() - 1].x || p.y != stroke[stroke.len() - 1].y)
+            {
+                let prev_p = map_pt(*prev_raw);
+                let dx = f32::from(end_p.x) - f32::from(prev_p.x);
+                let dy = f32::from(end_p.y) - f32::from(prev_p.y);
+                let len = (dx * dx + dy * dy).sqrt();
+                if len > 1.0 {
+                    let ux = dx / len;
+                    let uy = dy / len;
+                    let arrow_len = (line_width * 2.5).max(5.5);
+                    let spread = arrow_len * 0.58;
+                    let base_x = f32::from(end_p.x) - ux * arrow_len;
+                    let base_y = f32::from(end_p.y) - uy * arrow_len;
+                    let wing_x = -uy * spread;
+                    let wing_y = ux * spread;
+                    let mut ab = PathBuilder::stroke(px((line_width * 0.85).max(1.8)));
+                    ab.move_to(point(px(base_x + wing_x), px(base_y + wing_y)));
+                    ab.line_to(end_p);
+                    ab.line_to(point(px(base_x - wing_x), px(base_y - wing_y)));
+                    if let Ok(arrow_path) = ab.build() {
+                        window.paint_path(arrow_path, color);
+                    }
+                }
+            }
         }
     }
 }

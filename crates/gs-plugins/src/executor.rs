@@ -38,6 +38,10 @@ pub trait PlatformActuator {
     fn send_mouse(&self, settings: &MouseActionSettings, point: (i32, i32)) -> Result<(), String>;
     /// Launches an executable, file, or URI.
     fn launch_path(&self, path: &str, args: &str) -> Result<(), String>;
+    /// Activates an existing visible window for `path` if running, otherwise launches it.
+    fn activate_or_launch(&self, path: &str, args: &str) -> Result<(), String> {
+        self.launch_path(path, args)
+    }
     /// Runs a command or script (`PowerShell`, `Batch`, `Python`, `AutoHotkey`).
     fn run_script(&self, settings: &RunCommandSettings) -> Result<(), String>;
     /// Opens the default web browser.
@@ -167,7 +171,11 @@ pub fn execute_command_chain(
                 } else {
                     s.path
                 };
-                actuator.launch_path(&target, &s.arguments)
+                if s.activate_if_running {
+                    actuator.activate_or_launch(&target, &s.arguments)
+                } else {
+                    actuator.launch_path(&target, &s.arguments)
+                }
             }
             PluginKind::DefaultBrowser => actuator.open_default_browser(),
             PluginKind::RunCommand => {

@@ -59,6 +59,37 @@ impl PlatformActuator for Win32Actuator {
         }
     }
 
+    fn activate_or_launch(&self, path: &str, args: &str) -> Result<(), String> {
+        let exe_token = std::path::Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path);
+        if crate::window::activate_visible_app_window(exe_token) {
+            return Ok(());
+        }
+        if let Ok(()) = self.launch_path(path, args) {
+            return Ok(());
+        }
+        if exe_token.eq_ignore_ascii_case("chrome.exe") {
+            for var in ["ProgramFiles", "ProgramFiles(x86)", "LocalAppData"] {
+                if let Some(root) = std::env::var_os(var) {
+                    let candidate = std::path::PathBuf::from(root)
+                        .join("Google")
+                        .join("Chrome")
+                        .join("Application")
+                        .join("chrome.exe");
+                    if candidate.is_file()
+                        && let Some(cand_str) = candidate.to_str()
+                        && self.launch_path(cand_str, args).is_ok()
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(format!("未能启动或唤醒程序: {path}"))
+    }
+
     fn run_script(&self, settings: &RunCommandSettings) -> Result<(), String> {
         #[cfg(windows)]
         {

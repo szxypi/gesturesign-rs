@@ -31,7 +31,7 @@ pub use ipc::{IpcCommand, send_ipc_command, start_ipc_server};
 pub use mouse_hook::MouseHookConfig;
 pub use trail_overlay::{hide_trail_overlay, update_trail_overlay};
 pub use window::{
-    HookWindowProbe, focus_root_window_at_point, foreground_window_context,
-    is_protected_shell_surface, is_xbox_fullscreen_active, window_context_at_point,
-    window_context_for_hook,
+    HookWindowProbe, activate_visible_app_window, focus_root_window_at_point,
+    foreground_window_context, is_protected_shell_surface, is_xbox_fullscreen_active,
+    window_context_at_point, window_context_for_hook,
 };

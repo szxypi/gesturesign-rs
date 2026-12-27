@@ -78,6 +78,13 @@ const PRESETS: &[PresetEntry] = &[
         plugin: PluginKind::HotKey,
         settings: r#"{"Windows":true,"KeyCode":[68]}"#,
     },
+    PresetEntry {
+        title: "打开或切换 Chrome 浏览器",
+        gesture: "G形",
+        category: "浏览器",
+        plugin: PluginKind::LaunchApp,
+        settings: r#"{"Path":"chrome.exe","Arguments":"","ActivateIfRunning":true}"#,
+    },
 ];
 
 /// Renders the Action Library & Preset Store page.

@@ -96,6 +96,21 @@ pub fn focus_root_window_at_point(x: i32, y: i32) {
     let _ = (x, y);
 }
 
+/// Restores and brings to the foreground an already-open visible top-level window matching `exe_name`.
+/// Returns `true` if a running browser/app window was found and activated.
+#[must_use]
+pub fn activate_visible_app_window(exe_name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        win_impl::activate_visible_app(exe_name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe_name;
+        false
+    }
+}
+
 /// Detects whether Windows Xbox Game Bar / Gaming Fullscreen Experience is active.
 #[must_use]
 pub fn is_xbox_fullscreen_active() -> bool {
@@ -115,7 +130,8 @@ mod win_impl {
     use crate::display::ensure_thread_per_monitor_dpi;
     use gs_core::WindowContext;
     use std::path::Path;
-    use windows::Win32::Foundation::{HWND, MAX_PATH, POINT, RECT};
+    use windows::Win32::Foundation::{HWND, LPARAM, MAX_PATH, POINT, RECT};
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
@@ -124,10 +140,13 @@ mod win_impl {
         PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW,
-        GetWindowThreadProcessId, IsHungAppWindow, SetForegroundWindow, WindowFromPoint,
+        BringWindowToTop, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor,
+        GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
+        IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        WS_EX_TOOLWINDOW, WindowFromPoint,
     };
-    use windows::core::PWSTR;
+    use windows::core::{BOOL, PWSTR};
 
     pub fn foreground_window() -> WindowContext {
         ensure_thread_per_monitor_dpi();
@@ -171,6 +190,119 @@ mod win_impl {
         }
     }
 
+    fn bring_hwnd_to_front(hwnd: HWND) {
+        if hwnd.0.is_null() || unsafe { IsHungAppWindow(hwnd) }.as_bool() {
+            return;
+        }
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if hwnd == fg {
+            return;
+        }
+        let fg_hung = !fg.0.is_null() && unsafe { IsHungAppWindow(fg) }.as_bool();
+        if !fg.0.is_null() && !fg_hung {
+            let cur_tid = unsafe { GetCurrentThreadId() };
+            let fg_tid = unsafe { GetWindowThreadProcessId(fg, None) };
+            let attached = fg_tid != 0
+                && fg_tid != cur_tid
+                && unsafe { AttachThreadInput(cur_tid, fg_tid, true) }.as_bool();
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+            let _ = unsafe { BringWindowToTop(hwnd) };
+            if attached {
+                let _ = unsafe { AttachThreadInput(cur_tid, fg_tid, false) };
+            }
+        } else {
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+            let _ = unsafe { BringWindowToTop(hwnd) };
+        }
+    }
+
+    struct AppWindowSearch {
+        target_exe_lower: String,
+        best_uncloaked: Option<HWND>,
+        best_any: Option<HWND>,
+    }
+
+    unsafe extern "system" fn enum_app_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        if unsafe { GetWindow(hwnd, GW_OWNER) }
+            .is_ok_and(|owner| !owner.0.is_null())
+        {
+            return BOOL(1);
+        }
+        if unsafe { GetWindowTextLengthW(hwnd) } <= 0 {
+            return BOOL(1);
+        }
+
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == 0 {
+            return BOOL(1);
+        }
+
+        let search = unsafe { &mut *(lparam.0 as *mut AppWindowSearch) };
+        let exe = process_name(pid);
+        if !exe.eq_ignore_ascii_case(&search.target_exe_lower) {
+            return BOOL(1);
+        }
+
+        let mut cloaked: u32 = 0;
+        let is_cloaked = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            )
+        }
+        .is_ok()
+            && cloaked != 0;
+
+        if !is_cloaked {
+            search.best_uncloaked = Some(hwnd);
+            return BOOL(0);
+        }
+        if search.best_any.is_none() {
+            search.best_any = Some(hwnd);
+        }
+        BOOL(1)
+    }
+
+    pub fn activate_visible_app(exe_name: &str) -> bool {
+        ensure_thread_per_monitor_dpi();
+        let base = Path::new(exe_name.trim())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_else(|| exe_name.trim());
+        if base.is_empty() {
+            return false;
+        }
+        let target_exe_lower = if base.contains('.') {
+            base.to_ascii_lowercase()
+        } else {
+            format!("{}.exe", base.to_ascii_lowercase())
+        };
+        let mut search = AppWindowSearch {
+            target_exe_lower,
+            best_uncloaked: None,
+            best_any: None,
+        };
+        let _ = unsafe { EnumWindows(Some(enum_app_window_cb), LPARAM(&raw mut search as isize)) };
+        let Some(hwnd) = search.best_uncloaked.or(search.best_any) else {
+            return false;
+        };
+        bring_hwnd_to_front(hwnd);
+        true
+    }
+
     pub fn focus_at_point(x: i32, y: i32) {
         let hwnd = root_hwnd_at_point(x, y);
         if hwnd.0.is_null() || unsafe { IsHungAppWindow(hwnd) }.as_bool() {
@@ -191,19 +323,7 @@ mod win_impl {
                 return;
             }
         }
-        let fg_hung = !fg.0.is_null() && unsafe { IsHungAppWindow(fg) }.as_bool();
-        if !fg.0.is_null() && !fg_hung {
-            let cur_tid = unsafe { GetCurrentThreadId() };
-            let fg_tid = unsafe { GetWindowThreadProcessId(fg, None) };
-            let attached = fg_tid != 0 && fg_tid != cur_tid
-                && unsafe { AttachThreadInput(cur_tid, fg_tid, true) }.as_bool();
-            let _ = unsafe { SetForegroundWindow(hwnd) };
-            if attached {
-                let _ = unsafe { AttachThreadInput(cur_tid, fg_tid, false) };
-            }
-        } else {
-            let _ = unsafe { SetForegroundWindow(hwnd) };
-        }
+        bring_hwnd_to_front(hwnd);
     }
 
     pub fn check_xbox_shell() -> bool {
