@@ -145,26 +145,175 @@ impl GestureSignShell {
             .into_any_element()
     }
 
+    fn commit_cmd_text_field(&mut self, target: ActiveTextInput, value: String) {
+        use gs_plugins::catalog::{HotKeySettings, LaunchAppSettings, RunCommandSettings, parse_settings};
+        let Some(cmd) = self.state.selected_command_mut() else {
+            return;
+        };
+        match target {
+            ActiveTextInput::CmdName => {
+                cmd.name = value;
+            }
+            ActiveTextInput::CmdHotKey => {
+                let parsed = HotKeySettings::parse_shortcut(&value);
+                if let Ok(json) = serde_json::to_string(&parsed) {
+                    cmd.command_settings = json;
+                }
+            }
+            ActiveTextInput::CmdLaunchPath => {
+                let mut s: LaunchAppSettings = parse_settings(cmd);
+                s.path = value;
+                if let Ok(json) = serde_json::to_string(&s) {
+                    cmd.command_settings = json;
+                }
+            }
+            ActiveTextInput::CmdLaunchArgs => {
+                let mut s: LaunchAppSettings = parse_settings(cmd);
+                s.arguments = value;
+                if let Ok(json) = serde_json::to_string(&s) {
+                    cmd.command_settings = json;
+                }
+            }
+            ActiveTextInput::CmdScript => {
+                let mut s: RunCommandSettings = parse_settings(cmd);
+                s.command = value;
+                if let Ok(json) = serde_json::to_string(&s) {
+                    cmd.command_settings = json;
+                }
+            }
+            ActiveTextInput::CmdScriptArgs => {
+                let mut s: RunCommandSettings = parse_settings(cmd);
+                s.arguments = value;
+                if let Ok(json) = serde_json::to_string(&s) {
+                    cmd.command_settings = json;
+                }
+            }
+            ActiveTextInput::CmdText => {
+                cmd.command_settings = value;
+            }
+            _ => return,
+        }
+        self.state.save_apps_local();
+    }
+
+    fn read_cmd_text_field(&self, target: ActiveTextInput) -> Option<String> {
+        use gs_plugins::catalog::{LaunchAppSettings, RunCommandSettings, parse_settings};
+        if target == ActiveTextInput::CmdHotKey {
+            return Some(self.state.cmd_hotkey_buf.clone());
+        }
+        let cmd_idx = self.state.selected_cmd_idx?;
+        let cmd = self
+            .state
+            .apps
+            .rules
+            .get(self.state.selected_app_idx)?
+            .actions
+            .get(self.state.selected_action_idx)?
+            .commands
+            .get(cmd_idx)?;
+        Some(match target {
+            ActiveTextInput::CmdName => cmd.name.clone(),
+            ActiveTextInput::CmdLaunchPath => parse_settings::<LaunchAppSettings>(cmd).path,
+            ActiveTextInput::CmdLaunchArgs => parse_settings::<LaunchAppSettings>(cmd).arguments,
+            ActiveTextInput::CmdScript => parse_settings::<RunCommandSettings>(cmd).command,
+            ActiveTextInput::CmdScriptArgs => parse_settings::<RunCommandSettings>(cmd).arguments,
+            ActiveTextInput::CmdText => cmd.command_settings.clone(),
+            _ => return None,
+        })
+    }
+
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if ev.keystroke.key == "escape" && self.state.show_pie_overlay {
             self.state.show_pie_overlay = false;
             cx.notify();
             return;
         }
-        let Some(target) = self.state.active_input else {
-            return;
-        };
-        let is_app_text = matches!(
-            target,
-            ActiveTextInput::AppName | ActiveTextInput::AppMatch | ActiveTextInput::ActionName
-        );
-        if is_app_text && matches!(ev.keystroke.key.as_str(), "enter" | "escape") {
-            self.state.active_input = None;
-            self.state.sync_apps();
-            self.state.status_banner = Some("已保存编辑内容".into());
+        if ev.keystroke.key == "escape"
+            && (self.state.confirm_delete_app.is_some() || self.state.confirm_delete_action)
+        {
+            self.state.confirm_delete_app = None;
+            self.state.confirm_delete_action = false;
             cx.notify();
             return;
         }
+        let Some(target) = self.state.active_input else {
+            return;
+        };
+        let is_cmd_text = matches!(
+            target,
+            ActiveTextInput::CmdName
+                | ActiveTextInput::CmdHotKey
+                | ActiveTextInput::CmdLaunchPath
+                | ActiveTextInput::CmdLaunchArgs
+                | ActiveTextInput::CmdScript
+                | ActiveTextInput::CmdScriptArgs
+                | ActiveTextInput::CmdText
+        );
+        let is_app_text = is_cmd_text
+            || matches!(
+                target,
+                ActiveTextInput::AppName | ActiveTextInput::AppMatch | ActiveTextInput::ActionName
+            );
+        if matches!(ev.keystroke.key.as_str(), "enter" | "escape") {
+            if target == ActiveTextInput::CmdHotKey && ev.keystroke.key == "enter" {
+                let buf = self.state.cmd_hotkey_buf.clone();
+                self.commit_cmd_text_field(target, buf);
+            }
+            if is_app_text {
+                self.state.active_input = None;
+                self.state.sync_apps();
+                self.state.status_banner = Some("已保存编辑内容".into());
+                cx.notify();
+                return;
+            }
+            if ev.keystroke.key == "escape" {
+                self.state.active_input = None;
+                cx.notify();
+                return;
+            }
+        }
+
+        // Ctrl+V clipboard paste support for all text inputs
+        let pasted_text = if ev.keystroke.modifiers.control && ev.keystroke.key.eq_ignore_ascii_case("v") {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .map(|t| t.replace(['\r', '\n'], " ").trim().to_string())
+        } else {
+            None
+        };
+
+        if is_cmd_text {
+            let Some(mut value) = self.read_cmd_text_field(target) else {
+                self.state.active_input = None;
+                return;
+            };
+            let mut changed = false;
+            if let Some(p) = pasted_text {
+                if !p.is_empty() {
+                    value.push_str(&p);
+                    changed = true;
+                }
+            } else if ev.keystroke.key == "backspace" {
+                changed = value.pop().is_some();
+            } else if let Some(ch) = &ev.keystroke.key_char
+                && !ev.keystroke.modifiers.control
+                && !ev.keystroke.modifiers.alt
+                && ch != "\r"
+                && ch != "\n"
+            {
+                value.push_str(ch);
+                changed = true;
+            }
+            if changed {
+                if target == ActiveTextInput::CmdHotKey {
+                    self.state.cmd_hotkey_buf = value.clone();
+                }
+                self.commit_cmd_text_field(target, value);
+                cx.notify();
+            }
+            return;
+        }
+
         let selected_app_idx = self.state.selected_app_idx;
         let selected_action_idx = self.state.selected_action_idx;
         let buf: Option<&mut String> = match target {
@@ -190,11 +339,22 @@ impl GestureSignShell {
                 .get_mut(selected_app_idx)
                 .and_then(|r| r.actions.get_mut(selected_action_idx))
                 .map(|a| &mut a.name),
+            _ => None,
         };
         let Some(buf) = buf else {
             self.state.active_input = None;
             return;
         };
+        if let Some(p) = pasted_text {
+            if !p.is_empty() {
+                buf.push_str(&p);
+                if is_app_text {
+                    self.state.save_apps_local();
+                }
+                cx.notify();
+            }
+            return;
+        }
         if ev.keystroke.key == "backspace" {
             buf.pop();
             if is_app_text {
@@ -273,6 +433,8 @@ impl Render for GestureSignShell {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.active_tab = tab;
                         this.state.active_input = None;
+                        this.state.confirm_delete_app = None;
+                        this.state.confirm_delete_action = false;
                         this.content_scroll.set_offset(point(px(0.0), px(0.0)));
                         cx.notify();
                     }))
@@ -292,7 +454,7 @@ impl Render for GestureSignShell {
         }
 
         let nav_panel = div()
-            .w(px(216.0))
+            .w(px(192.0))
             .flex_shrink_0()
             .h_full()
             .min_h(px(0.0))

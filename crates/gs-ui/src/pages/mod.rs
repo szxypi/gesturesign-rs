@@ -2,6 +2,7 @@
 
 pub mod about;
 pub mod actions;
+mod actions_commands;
 mod actions_detail;
 pub mod common;
 pub mod gestures;

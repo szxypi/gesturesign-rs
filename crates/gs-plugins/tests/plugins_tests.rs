@@ -159,3 +159,50 @@ fn plugin_kind_roundtrip_and_executor_all_variants() {
     assert!(rep2.errors[0].contains("boom"));
     action_more.commands.clear();
 }
+
+#[test]
+fn hotkey_extended_keys_and_empty_json_guards() {
+    for (spec, expected) in [
+        ("Home", "Home"),
+        ("End", "End"),
+        ("PageUp", "PageUp"),
+        ("PageDown", "PageDown"),
+        ("Insert", "Insert"),
+        ("Delete", "Delete"),
+        ("Ctrl+Shift+F13", "Ctrl+Shift+F13"),
+        ("Ctrl+/", "Ctrl+/"),
+    ] {
+        assert_eq!(HotKeySettings::parse_shortcut(spec).display(), expected);
+    }
+
+    let action = Action {
+        name: "EmptyJson".into(),
+        gesture_name: "L形".into(),
+        condition: String::new(),
+        is_enabled: true,
+        activate_window: None,
+        commands: vec![
+            CommandSpec {
+                name: "LaunchEmpty".into(),
+                plugin_class: PluginKind::LaunchApp.legacy_class_name().into(),
+                plugin_filename: String::new(),
+                command_settings: r#"{"Path":"","Arguments":"","ActivateIfRunning":true}"#.into(),
+                is_enabled: true,
+            },
+            CommandSpec {
+                name: "ScriptEmpty".into(),
+                plugin_class: PluginKind::RunCommand.legacy_class_name().into(),
+                plugin_filename: String::new(),
+                command_settings: r#"{"Command":"","engine":"PowerShell"}"#.into(),
+                is_enabled: true,
+            },
+        ],
+        continuous_gesture: None,
+        ignored_devices: 0,
+    };
+    let act = MockActuator { calls: AtomicUsize::new(0) };
+    let rep = execute_command_chain(&action, &CommandContext::default(), &act);
+    assert_eq!(rep.executed_steps, 2);
+    assert_eq!(rep.errors.len(), 2);
+    assert_eq!(act.calls.load(Ordering::SeqCst), 0);
+}

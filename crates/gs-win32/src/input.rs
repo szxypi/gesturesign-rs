@@ -51,7 +51,7 @@ pub fn set_mouse_hook_runtime(config: &AppConfig, apps: &ApplicationManager) {
             };
             guard.ignore_fullscreen = config.ignore_fullscreen || config.ignore_fullscreen_video;
             guard.need_title = apps.rules.iter().any(|r| {
-                r.kind == AppTargetKind::Ignored
+                matches!(r.kind, AppTargetKind::Ignored | AppTargetKind::User)
                     && r.is_enabled
                     && matches!(
                         r.match_using,
@@ -59,7 +59,7 @@ pub fn set_mouse_hook_runtime(config: &AppConfig, apps: &ApplicationManager) {
                     )
             });
             guard.need_class = apps.rules.iter().any(|r| {
-                r.kind == AppTargetKind::Ignored
+                matches!(r.kind, AppTargetKind::Ignored | AppTargetKind::User)
                     && r.is_enabled
                     && matches!(r.match_using, MatchUsing::WindowClass)
             });

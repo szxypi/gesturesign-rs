@@ -217,7 +217,12 @@ pub fn run_script(settings: &RunCommandSettings) -> Result<(), String> {
     let mut cmd = match settings.engine {
         ScriptEngine::PowerShell => {
             let mut c = Command::new("powershell.exe");
-            c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &settings.command]);
+            let lower = settings.command.trim().to_ascii_lowercase();
+            if lower.ends_with(".ps1") {
+                c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &settings.command]);
+            } else {
+                c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &settings.command]);
+            }
             c
         }
         ScriptEngine::Python => {

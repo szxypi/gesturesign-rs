@@ -192,6 +192,25 @@ pub struct AppRule {
 }
 
 impl AppRule {
+    /// Returns a human-readable validation error if a `User` rule has an empty pattern or invalid regex.
+    #[must_use]
+    pub fn validate_match_pattern(&self) -> Option<String> {
+        if self.kind != AppTargetKind::User {
+            return None;
+        }
+        if self.match_string.trim().is_empty() {
+            return Some("未填写匹配进程/窗口条件，该规则不会匹配任何应用".into());
+        }
+        if self.is_regex
+            && let Err(err) = RegexBuilder::new(&self.match_string)
+                .case_insensitive(true)
+                .build()
+        {
+            return Some(format!("正则表达式无效：{err}"));
+        }
+        None
+    }
+
     /// Evaluates whether this rule matches `win`.
     #[must_use]
     pub fn matches_window(&self, win: &WindowContext) -> bool {
@@ -380,6 +399,7 @@ impl ApplicationManager {
             match rule.kind {
                 AppTargetKind::Ignored if rule.is_enabled => return Some(idx),
                 AppTargetKind::Ignored => {}
+                AppTargetKind::User if !rule.is_enabled => {}
                 AppTargetKind::User => {
                     out_indices.insert(global_start, idx);
                     global_start += 1;
@@ -402,6 +422,7 @@ impl ApplicationManager {
             match rule.kind {
                 AppTargetKind::Ignored if rule.is_enabled => return vec![rule],
                 AppTargetKind::Ignored => {}
+                AppTargetKind::User if !rule.is_enabled => {}
                 AppTargetKind::User => user.push(rule),
                 AppTargetKind::Global => global.push(rule),
             }
@@ -430,6 +451,7 @@ impl ApplicationManager {
             match rule.kind {
                 AppTargetKind::Ignored if rule.is_enabled => return None,
                 AppTargetKind::Ignored => {}
+                AppTargetKind::User if !rule.is_enabled => {}
                 AppTargetKind::User => {
                     if user_action.is_none() {
                         user_action = rule

@@ -166,12 +166,15 @@ pub fn execute_command_chain(
             }
             PluginKind::LaunchApp | PluginKind::OpenFile => {
                 let s: LaunchAppSettings = parse_settings(cmd);
-                let target = if s.path.is_empty() {
-                    cmd.command_settings.clone()
+                let raw = cmd.command_settings.trim();
+                let target = if s.path.is_empty() && !raw.starts_with('{') {
+                    raw.to_string()
                 } else {
                     s.path
                 };
-                if s.activate_if_running {
+                if target.trim().is_empty() {
+                    Err("未设置启动路径或网址".into())
+                } else if s.activate_if_running {
                     actuator.activate_or_launch(&target, &s.arguments)
                 } else {
                     actuator.launch_path(&target, &s.arguments)
@@ -180,13 +183,18 @@ pub fn execute_command_chain(
             PluginKind::DefaultBrowser => actuator.open_default_browser(),
             PluginKind::RunCommand => {
                 let mut s: RunCommandSettings = parse_settings(cmd);
-                if s.command.is_empty() {
-                    s.command = cmd.command_settings.clone();
+                let raw = cmd.command_settings.trim();
+                if s.command.is_empty() && !raw.starts_with('{') {
+                    s.command = raw.to_string();
                 }
-                if s.engine == ScriptEngine::CommandLine {
-                    s.engine = infer_script_engine(&s.command);
+                if s.command.trim().is_empty() {
+                    Err("未设置要执行的命令或脚本路径".into())
+                } else {
+                    if s.engine == ScriptEngine::CommandLine {
+                        s.engine = infer_script_engine(&s.command);
+                    }
+                    actuator.run_script(&s)
                 }
-                actuator.run_script(&s)
             }
             PluginKind::Volume => {
                 let s: VolumeSettings = parse_settings(cmd);

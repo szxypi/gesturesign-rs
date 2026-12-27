@@ -470,3 +470,63 @@ fn microsoft_office_compatibility_and_batch_patterns() {
     assert!(apps.is_window_ignored(&ppt));
     assert!(!apps.is_window_ignored(&outlook));
 }
+
+#[test]
+fn disabled_user_app_rule_falls_back_to_global() {
+    let mut apps = ApplicationManager::default();
+    apps.rules.push(AppRule {
+        kind: AppTargetKind::Global,
+        name: "Global".into(),
+        group: String::new(),
+        match_using: MatchUsing::All,
+        match_string: String::new(),
+        is_regex: false,
+        is_enabled: true,
+        limit_number_of_fingers: 1,
+        block_touch_input_threshold: 0,
+        actions: vec![Action {
+            name: "GlobalAction".into(),
+            gesture_name: "L形".into(),
+            condition: String::new(),
+            is_enabled: true,
+            activate_window: None,
+            commands: vec![],
+            continuous_gesture: None,
+            ignored_devices: 0,
+        }],
+    });
+    apps.rules.push(AppRule {
+        kind: AppTargetKind::User,
+        name: "DisabledChrome".into(),
+        group: String::new(),
+        match_using: MatchUsing::Executable,
+        match_string: "chrome.exe".into(),
+        is_regex: false,
+        is_enabled: false,
+        limit_number_of_fingers: 1,
+        block_touch_input_threshold: 0,
+        actions: vec![Action {
+            name: "ChromeOverride".into(),
+            gesture_name: "L形".into(),
+            condition: String::new(),
+            is_enabled: true,
+            activate_window: None,
+            commands: vec![],
+            continuous_gesture: None,
+            ignored_devices: 0,
+        }],
+    });
+    let chrome = WindowContext {
+        executable: "chrome.exe".into(),
+        ..Default::default()
+    };
+    assert_eq!(apps.resolve_for_window(&chrome).len(), 1);
+    assert_eq!(apps.resolve_for_window(&chrome)[0].kind, AppTargetKind::Global);
+    let mut idxs = Vec::new();
+    assert!(apps.resolve_indices_for_window(&chrome, &mut idxs).is_none());
+    assert_eq!(idxs, vec![0]);
+    assert_eq!(
+        apps.find_action(&chrome, "L形").map(|a| a.name.as_str()),
+        Some("GlobalAction")
+    );
+}

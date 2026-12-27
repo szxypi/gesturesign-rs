@@ -85,11 +85,11 @@ fn open_or_activate_main_window(cx: &mut App, shell_entity: &Entity<GestureSignS
         .or_else(|| cx.displays().into_iter().next());
     let bounds = if let Some(disp) = display_opt {
         let vis = disp.visible_bounds();
-        let w = px((f32::from(vis.size.width) * 0.90).clamp(640.0, 1260.0));
-        let h = px((f32::from(vis.size.height) * 0.88).clamp(480.0, 820.0));
+        let w = px((f32::from(vis.size.width) * 0.90).clamp(720.0, 1340.0));
+        let h = px((f32::from(vis.size.height) * 0.88).clamp(520.0, 860.0));
         Bounds::centered(Some(disp.id()), size(w, h), cx)
     } else {
-        Bounds::centered(None, size(px(1220.0), px(780.0)), cx)
+        Bounds::centered(None, size(px(1280.0), px(800.0)), cx)
     };
     let opening = cx.open_window(
         WindowOptions {

@@ -130,12 +130,22 @@ pub struct UiState {
     pub status_banner: Option<String>,
     /// Hovered wedge index in PieMenu preview.
     pub hovered_pie_wedge: Option<usize>,
-    /// Active text input focus target (`Search`, `DraftName`, `BatchIgnored`, `AppName`, `AppMatch`, `ActionName`).
+    /// Active text input focus target.
     pub active_input: Option<ActiveTextInput>,
     /// Expanded inline gesture picker / mini drawing canvas inside Action Detail.
     pub action_gesture_picker_open: bool,
     /// Filter inside Action Detail gesture picker (`0` = All, `1` = Mouse/Single-stroke, `2` = Multi-finger).
     pub action_gesture_filter: usize,
+    /// Currently expanded command step index inside Action Detail.
+    pub selected_cmd_idx: Option<usize>,
+    /// Whether the grouped "Add Command" catalog drawer is expanded.
+    pub cmd_picker_open: bool,
+    /// Two-click inline delete confirmation target for User app rules.
+    pub confirm_delete_app: Option<usize>,
+    /// Two-click inline delete confirmation flag for the selected action.
+    pub confirm_delete_action: bool,
+    /// Scratch shortcut string while editing a HotKey command step.
+    pub cmd_hotkey_buf: String,
     /// Window under cursor captured when the active mouse gesture began.
     pub active_mouse_window: Option<gs_core::WindowContext>,
 }
@@ -155,6 +165,20 @@ pub enum ActiveTextInput {
     AppMatch,
     /// Selected Action name in Action Detail panel.
     ActionName,
+    /// Selected command step display name.
+    CmdName,
+    /// Selected HotKey step shortcut expression (`Ctrl+Shift+T`).
+    CmdHotKey,
+    /// Selected LaunchApp / OpenFile path or URL.
+    CmdLaunchPath,
+    /// Selected LaunchApp / OpenFile arguments.
+    CmdLaunchArgs,
+    /// Selected RunCommand script / command line.
+    CmdScript,
+    /// Selected RunCommand arguments.
+    CmdScriptArgs,
+    /// Selected SendKeystrokes / Notifier plain text.
+    CmdText,
 }
 
 fn default_mouse_first_gestures() -> GestureManager {
@@ -400,6 +424,11 @@ impl UiState {
             active_input: None,
             action_gesture_picker_open: false,
             action_gesture_filter: 1,
+            selected_cmd_idx: Some(0),
+            cmd_picker_open: false,
+            confirm_delete_app: None,
+            confirm_delete_action: false,
+            cmd_hotkey_buf: String::new(),
             active_mouse_window: None,
         }
     }
@@ -452,6 +481,275 @@ impl UiState {
         let _ = send_ipc_command(&IpcCommand::LoadApplications);
     }
 
+    /// Switches selected app rule and clears transient editing/confirmation state.
+    pub fn select_app(&mut self, idx: usize) {
+        self.selected_app_idx = idx;
+        self.selected_action_idx = 0;
+        self.selected_cmd_idx = self
+            .apps
+            .rules
+            .get(idx)
+            .and_then(|r| r.actions.first())
+            .and_then(|a| (!a.commands.is_empty()).then_some(0));
+        self.action_gesture_picker_open = false;
+        self.cmd_picker_open = false;
+        self.confirm_delete_app = None;
+        self.confirm_delete_action = false;
+        self.pad_strokes.clear();
+        self.active_pad_stroke.clear();
+        self.pad_preview_match = None;
+        self.draft_name.clear();
+        self.cmd_hotkey_buf.clear();
+        if self.active_input != Some(ActiveTextInput::Search) {
+            self.active_input = None;
+        }
+    }
+
+    /// Switches selected action within the current app and clears transient editing state.
+    pub fn select_action(&mut self, action_idx: usize) {
+        self.selected_action_idx = action_idx;
+        self.selected_cmd_idx = self
+            .apps
+            .rules
+            .get(self.selected_app_idx)
+            .and_then(|r| r.actions.get(action_idx))
+            .and_then(|a| (!a.commands.is_empty()).then_some(0));
+        self.action_gesture_picker_open = false;
+        self.cmd_picker_open = false;
+        self.confirm_delete_action = false;
+        self.pad_strokes.clear();
+        self.active_pad_stroke.clear();
+        self.pad_preview_match = None;
+        self.draft_name.clear();
+        self.cmd_hotkey_buf.clear();
+        if self.active_input != Some(ActiveTextInput::Search) {
+            self.active_input = None;
+        }
+    }
+
+    /// Returns the first single-stroke mouse gesture not yet used by an enabled action in `app_idx`.
+    #[must_use]
+    pub fn first_unbound_mouse_gesture(&self, app_idx: usize) -> String {
+        let used: std::collections::HashSet<&str> = self
+            .apps
+            .rules
+            .get(app_idx)
+            .map(|r| {
+                r.actions
+                    .iter()
+                    .filter(|a| a.is_enabled && !a.gesture_name.is_empty())
+                    .map(|a| a.gesture_name.as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.gestures
+            .gestures()
+            .iter()
+            .find(|g| {
+                g.point_patterns
+                    .first()
+                    .is_some_and(|p| p.points.len() == 1)
+                    && !used.contains(g.name.as_str())
+            })
+            .or_else(|| {
+                self.gestures.gestures().iter().find(|g| {
+                    g.point_patterns
+                        .first()
+                        .is_some_and(|p| p.points.len() == 1)
+                })
+            })
+            .or_else(|| self.gestures.gestures().first())
+            .map_or_else(String::new, |g| g.name.clone())
+    }
+
+    /// Returns names of other enabled actions in the same app that share the same gesture.
+    #[must_use]
+    pub fn action_gesture_conflicts(&self, app_idx: usize, action_idx: usize) -> Vec<String> {
+        let Some(app) = self.apps.rules.get(app_idx) else {
+            return Vec::new();
+        };
+        let Some(act) = app.actions.get(action_idx) else {
+            return Vec::new();
+        };
+        if !act.is_enabled || act.gesture_name.trim().is_empty() {
+            return Vec::new();
+        }
+        app.actions
+            .iter()
+            .enumerate()
+            .filter(|(i, other)| {
+                *i != action_idx
+                    && other.is_enabled
+                    && other.gesture_name.eq_ignore_ascii_case(&act.gesture_name)
+            })
+            .map(|(_, other)| other.name.clone())
+            .collect()
+    }
+
+    /// If `app_idx` is a `User` app, returns the name of the enabled Global action overridden by `gesture_name`.
+    #[must_use]
+    pub fn global_override_name(&self, app_idx: usize, gesture_name: &str) -> Option<String> {
+        if gesture_name.trim().is_empty() {
+            return None;
+        }
+        let app = self.apps.rules.get(app_idx)?;
+        if app.kind != AppTargetKind::User {
+            return None;
+        }
+        self.apps
+            .rules
+            .iter()
+            .filter(|r| r.kind == AppTargetKind::Global)
+            .flat_map(|r| r.actions.iter())
+            .find(|a| a.is_enabled && a.gesture_name.eq_ignore_ascii_case(gesture_name))
+            .map(|a| a.name.clone())
+    }
+
+    /// Returns a validation error message if a User app rule's match pattern is empty or invalid regex.
+    #[must_use]
+    pub fn validate_app_match(rule: &AppRule) -> Option<String> {
+        rule.validate_match_pattern()
+    }
+
+    /// Creates a new action in the currently selected app using an unbound mouse gesture.
+    pub fn create_new_action(&mut self) -> bool {
+        let app_idx = self.selected_app_idx;
+        let default_gest = self.first_unbound_mouse_gesture(app_idx);
+        let Some(app) = self.apps.rules.get_mut(app_idx) else {
+            return false;
+        };
+        app.actions.insert(
+            0,
+            Action {
+                name: "新建动作".into(),
+                gesture_name: default_gest,
+                condition: String::new(),
+                is_enabled: true,
+                activate_window: None,
+                commands: vec![CommandSpec {
+                    name: "复制 (Ctrl+C)".into(),
+                    plugin_class: PluginKind::HotKey.legacy_class_name().into(),
+                    plugin_filename: "GestureSign.CorePlugins.dll".into(),
+                    command_settings: r#"{"Control":true,"KeyCode":[67]}"#.into(),
+                    is_enabled: true,
+                }],
+                continuous_gesture: None,
+                ignored_devices: 0,
+            },
+        );
+        self.selected_action_idx = 0;
+        self.selected_cmd_idx = Some(0);
+        self.action_gesture_picker_open = true;
+        self.cmd_picker_open = false;
+        self.confirm_delete_action = false;
+        self.pad_strokes.clear();
+        self.active_pad_stroke.clear();
+        self.pad_preview_match = None;
+        self.draft_name.clear();
+        self.cmd_hotkey_buf.clear();
+        self.sync_apps();
+        self.status_banner = Some("已新建动作（已自动避开已占用手势），请在右侧编辑名称、手势和命令".into());
+        true
+    }
+
+    /// Duplicates the selected action right below itself with a free gesture to prevent silent conflict.
+    pub fn duplicate_selected_action(&mut self) -> bool {
+        let app_idx = self.selected_app_idx;
+        let act_idx = self.selected_action_idx;
+        let unbound = self.first_unbound_mouse_gesture(app_idx);
+        let Some(app) = self.apps.rules.get_mut(app_idx) else {
+            return false;
+        };
+        let Some(orig) = app.actions.get(act_idx).cloned() else {
+            return false;
+        };
+        let mut copy = orig;
+        copy.name = format!("{} (副本)", copy.name);
+        copy.gesture_name = unbound;
+        let new_idx = act_idx + 1;
+        app.actions.insert(new_idx, copy);
+        self.selected_action_idx = new_idx;
+        self.selected_cmd_idx = app
+            .actions
+            .get(new_idx)
+            .and_then(|a| (!a.commands.is_empty()).then_some(0));
+        self.confirm_delete_action = false;
+        self.action_gesture_picker_open = true;
+        self.sync_apps();
+        self.status_banner = Some("已复制动作，请确认或更换绑定的手势".into());
+        true
+    }
+
+    /// Moves the selected action up (`up=true`) or down (`up=false`) to adjust match priority.
+    pub fn move_selected_action(&mut self, up: bool) -> bool {
+        let Some(app) = self.apps.rules.get_mut(self.selected_app_idx) else {
+            return false;
+        };
+        let idx = self.selected_action_idx;
+        if up {
+            if idx == 0 || idx >= app.actions.len() {
+                return false;
+            }
+            app.actions.swap(idx, idx - 1);
+            self.selected_action_idx = idx - 1;
+        } else {
+            if idx + 1 >= app.actions.len() {
+                return false;
+            }
+            app.actions.swap(idx, idx + 1);
+            self.selected_action_idx = idx + 1;
+        }
+        self.confirm_delete_action = false;
+        self.sync_apps();
+        true
+    }
+
+    /// Deletes the currently selected action and safely clamps selection indices.
+    pub fn delete_selected_action(&mut self) -> bool {
+        let Some(app) = self.apps.rules.get_mut(self.selected_app_idx) else {
+            return false;
+        };
+        if self.selected_action_idx >= app.actions.len() {
+            return false;
+        }
+        let removed_name = app.actions.remove(self.selected_action_idx).name;
+        if app.actions.is_empty() {
+            self.selected_action_idx = 0;
+            self.selected_cmd_idx = None;
+        } else if self.selected_action_idx >= app.actions.len() {
+            self.selected_action_idx = app.actions.len() - 1;
+            self.selected_cmd_idx = app.actions[self.selected_action_idx]
+                .commands
+                .first()
+                .map(|_| 0);
+        } else {
+            self.selected_cmd_idx = app.actions[self.selected_action_idx]
+                .commands
+                .first()
+                .map(|_| 0);
+        }
+        self.confirm_delete_action = false;
+        self.action_gesture_picker_open = false;
+        self.cmd_picker_open = false;
+        self.active_input = None;
+        self.cmd_hotkey_buf.clear();
+        self.sync_apps();
+        self.status_banner = Some(format!("已删除动作「{removed_name}」"));
+        true
+    }
+
+    /// Returns a mutable reference to the currently selected command step, if any.
+    pub fn selected_command_mut(&mut self) -> Option<&mut CommandSpec> {
+        let cmd_idx = self.selected_cmd_idx?;
+        self.apps
+            .rules
+            .get_mut(self.selected_app_idx)?
+            .actions
+            .get_mut(self.selected_action_idx)?
+            .commands
+            .get_mut(cmd_idx)
+    }
+
     /// Appends a new customizable `User` application profile, selects it, and returns its index.
     pub fn add_user_app(&mut self) -> usize {
         let user_count = self
@@ -474,12 +772,10 @@ impl UiState {
             block_touch_input_threshold: 0,
             actions: Vec::new(),
         });
-        self.selected_app_idx = idx;
-        self.selected_action_idx = 0;
-        self.action_gesture_picker_open = false;
+        self.select_app(idx);
         self.active_input = Some(ActiveTextInput::AppMatch);
         self.sync_apps();
-        self.status_banner = Some("已新增应用规则（可直接在上方编辑名称、匹配进程或删除该应用）".into());
+        self.status_banner = Some("已新增应用规则（可直接在上方编辑名称、匹配进程、规则模式或删除）".into());
         idx
     }
 
@@ -501,13 +797,20 @@ impl UiState {
             self.selected_app_idx -= 1;
         }
         self.selected_action_idx = 0;
+        self.selected_cmd_idx = self
+            .apps
+            .rules
+            .get(self.selected_app_idx)
+            .and_then(|r| r.actions.first())
+            .and_then(|a| (!a.commands.is_empty()).then_some(0));
         self.action_gesture_picker_open = false;
-        if matches!(
-            self.active_input,
-            Some(ActiveTextInput::AppName | ActiveTextInput::AppMatch | ActiveTextInput::ActionName)
-        ) {
+        self.cmd_picker_open = false;
+        self.confirm_delete_app = None;
+        self.confirm_delete_action = false;
+        if self.active_input != Some(ActiveTextInput::Search) {
             self.active_input = None;
         }
+        self.cmd_hotkey_buf.clear();
         self.sync_apps();
         self.status_banner = Some(format!("已删除应用规则「{removed_name}」"));
         true
@@ -525,7 +828,11 @@ impl UiState {
         let act_name = act.name.clone();
         self.action_gesture_picker_open = false;
         self.sync_apps();
-        self.status_banner = Some(format!("已将动作「{act_name}」绑定到手势「{gesture_name}」"));
+        self.status_banner = if gesture_name.is_empty() {
+            Some(format!("已解绑动作「{act_name}」的手势"))
+        } else {
+            Some(format!("已将动作「{act_name}」绑定到手势「{gesture_name}」"))
+        };
         true
     }
 
@@ -919,5 +1226,49 @@ mod tests {
         assert!(state.delete_app_rule(added_idx));
         assert_eq!(state.apps.rules.len(), initial_len);
         assert!(state.selected_app_idx < state.apps.rules.len());
+    }
+
+    #[test]
+    fn action_helpers_conflict_override_validation_and_reorder() {
+        let mut state = UiState::load();
+        let app_idx = state.add_user_app();
+        assert!(UiState::validate_app_match(&state.apps.rules[app_idx]).is_none());
+
+        state.apps.rules[app_idx].match_string.clear();
+        assert!(UiState::validate_app_match(&state.apps.rules[app_idx]).is_some());
+
+        state.apps.rules[app_idx].match_string = "[invalid".into();
+        state.apps.rules[app_idx].is_regex = true;
+        assert!(UiState::validate_app_match(&state.apps.rules[app_idx]).is_some());
+
+        state.apps.rules[app_idx].match_string = r"chrome\.exe".into();
+        assert!(UiState::validate_app_match(&state.apps.rules[app_idx]).is_none());
+
+        // New action picks an unbound gesture and duplicating it avoids immediate conflict
+        assert!(state.create_new_action());
+        let first_gest = state.apps.rules[app_idx].actions[0].gesture_name.clone();
+        assert!(!first_gest.is_empty());
+        assert!(state.duplicate_selected_action());
+        assert_eq!(state.apps.rules[app_idx].actions.len(), 2);
+        let second_gest = state.apps.rules[app_idx].actions[1].gesture_name.clone();
+        assert_ne!(first_gest, second_gest);
+        assert!(state.action_gesture_conflicts(app_idx, 0).is_empty());
+
+        // Force conflict & verify detection
+        state.apps.rules[app_idx].actions[1].gesture_name = first_gest.clone();
+        assert_eq!(state.action_gesture_conflicts(app_idx, 0).len(), 1);
+        assert_eq!(state.action_gesture_conflicts(app_idx, 1).len(), 1);
+
+        // Global override detection on User app
+        assert!(state.global_override_name(app_idx, "L形").is_some());
+
+        // Reorder & safe delete
+        state.selected_action_idx = 1;
+        assert!(state.move_selected_action(true));
+        assert_eq!(state.selected_action_idx, 0);
+        assert!(state.delete_selected_action());
+        assert_eq!(state.apps.rules[app_idx].actions.len(), 1);
+
+        assert!(state.delete_app_rule(app_idx));
     }
 }

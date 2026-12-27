@@ -228,30 +228,67 @@ fn vk_name(vk: u16) -> String {
         8 => "Backspace".into(),
         9 => "Tab".into(),
         13 => "Enter".into(),
+        19 => "Pause".into(),
         27 => "Esc".into(),
         32 => "Space".into(),
+        33 => "PageUp".into(),
+        34 => "PageDown".into(),
+        35 => "End".into(),
+        36 => "Home".into(),
         37 => "Left".into(),
         38 => "Up".into(),
         39 => "Right".into(),
         40 => "Down".into(),
+        44 => "PrintScreen".into(),
+        45 => "Insert".into(),
+        46 => "Delete".into(),
         48..=57 | 65..=90 => ((vk as u8) as char).to_string(),
-        112..=123 => format!("F{}", vk - 111),
+        112..=135 => format!("F{}", vk - 111),
         166 => "BrowserBack".into(),
         167 => "BrowserForward".into(),
+        173 => "VolumeMute".into(),
+        174 => "VolumeDown".into(),
+        175 => "VolumeUp".into(),
         179 => "MediaPlayPause".into(),
+        186 => ";".into(),
+        187 => "=".into(),
+        188 => ",".into(),
+        189 => "-".into(),
+        190 => ".".into(),
+        191 => "/".into(),
+        192 => "`".into(),
+        219 => "[".into(),
+        220 => "\\".into(),
+        221 => "]".into(),
+        222 => "'".into(),
         _ => format!("VK_{vk}"),
     }
 }
 
 fn parse_vk_token(lower: &str) -> Option<u16> {
     if lower.len() == 1 {
-        let b = lower.as_bytes()[0].to_ascii_uppercase();
-        if b.is_ascii_alphanumeric() {
-            return Some(u16::from(b));
+        let ch = lower.as_bytes()[0];
+        let upper = ch.to_ascii_uppercase();
+        if upper.is_ascii_alphanumeric() {
+            return Some(u16::from(upper));
         }
+        return match ch {
+            b';' => Some(186),
+            b'=' => Some(187),
+            b',' => Some(188),
+            b'-' => Some(189),
+            b'.' => Some(190),
+            b'/' => Some(191),
+            b'`' => Some(192),
+            b'[' => Some(219),
+            b'\\' => Some(220),
+            b']' => Some(221),
+            b'\'' => Some(222),
+            _ => None,
+        };
     }
     if let Some(num) = lower.strip_prefix('f').and_then(|s| s.parse::<u16>().ok())
-        && (1..=12).contains(&num)
+        && (1..=24).contains(&num)
     {
         return Some(111 + num);
     }
@@ -259,13 +296,28 @@ fn parse_vk_token(lower: &str) -> Option<u16> {
         "backspace" | "back" => Some(8),
         "tab" => Some(9),
         "enter" | "return" => Some(13),
+        "pause" => Some(19),
         "esc" | "escape" => Some(27),
         "space" => Some(32),
+        "pageup" | "pgup" => Some(33),
+        "pagedown" | "pgdn" => Some(34),
+        "end" => Some(35),
+        "home" => Some(36),
         "left" => Some(37),
         "up" => Some(38),
         "right" => Some(39),
         "down" => Some(40),
+        "printscreen" | "prtsc" => Some(44),
+        "insert" | "ins" => Some(45),
         "del" | "delete" => Some(46),
+        "browserback" => Some(166),
+        "browserforward" => Some(167),
+        "volumemute" => Some(173),
+        "volumedown" => Some(174),
+        "volumeup" => Some(175),
+        "mediaplaypause" => Some(179),
+        "plus" => Some(187),
+        "minus" => Some(189),
         _ => None,
     }
 }
