@@ -13,4 +13,6 @@ pub mod service;
 pub use capture::{
     CaptureMode, CaptureSession, EdgeClickGate, GestureHintLayout, HintRect, TouchScreenReleaseTracker,
 };
-pub use service::{DaemonEvent, DaemonHealth, DaemonState, RecognitionOutcome};
+pub use service::{
+    DaemonEvent, DaemonHealth, DaemonState, RecognitionOutcome, is_browser_executable,
+};

@@ -184,6 +184,8 @@ fn daemon_touch_tracker_edge_gate_capture_and_log_ring() {
 struct RecordingActuator {
     smart_close_browser_flags: std::sync::Mutex<Vec<bool>>,
     hotkey_count: AtomicUsize,
+    hotkeys: std::sync::Mutex<Vec<HotKeySettings>>,
+    focus_points: std::sync::Mutex<Vec<(i32, i32)>>,
 }
 
 impl Default for RecordingActuator {
@@ -191,13 +193,16 @@ impl Default for RecordingActuator {
         Self {
             smart_close_browser_flags: std::sync::Mutex::new(Vec::new()),
             hotkey_count: AtomicUsize::new(0),
+            hotkeys: std::sync::Mutex::new(Vec::new()),
+            focus_points: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
 
 impl PlatformActuator for RecordingActuator {
-    fn send_hotkey(&self, _: &HotKeySettings) -> Result<(), String> {
+    fn send_hotkey(&self, hk: &HotKeySettings) -> Result<(), String> {
         self.hotkey_count.fetch_add(1, Ordering::SeqCst);
+        self.hotkeys.lock().unwrap().push(hk.clone());
         Ok(())
     }
     fn send_text(&self, _: &str) -> Result<(), String> { Ok(()) }
@@ -216,6 +221,10 @@ impl PlatformActuator for RecordingActuator {
     fn notify(&self, _: &str, _: &str) -> Result<(), String> { Ok(()) }
     fn toggle_touch_keyboard(&self) -> Result<(), String> { Ok(()) }
     fn toggle_recognition(&self, _: bool) -> Result<(), String> { Ok(()) }
+    fn focus_window_at(&self, pt: (i32, i32)) -> Result<(), String> {
+        self.focus_points.lock().unwrap().push(pt);
+        Ok(())
+    }
 }
 
 #[test]
@@ -313,4 +322,65 @@ fn microsoft_office_daemon_execution_webview2_and_batch_ignore() {
     // Disabling the Ignored rule restores Office gestures immediately
     daemon.apps.rules.last_mut().unwrap().is_enabled = false;
     assert_eq!(daemon.process_completed_strokes(std::slice::from_ref(&stroke), &word, None, 800, &act).action_name.as_deref(), Some("SmartClose"));
+}
+
+#[test]
+fn chrome_mouse_gestures_wheel_tab_switch_rocker_and_template_accuracy() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let gm = gs_core::GestureManager::load_from_file(&root.join("assets/defaults/MouseGestures.gest"))
+        .expect("load MouseGestures.gest");
+    let am = gs_core::ApplicationManager::load_from_file(&root.join("assets/defaults/MouseActions.gsa"))
+        .expect("load MouseActions.gsa");
+
+    assert_eq!(gm.gestures().len(), 18);
+
+    // Every single mouse gesture template must self-match without ambiguity
+    let mut verifier = gm.clone();
+    for g in gm.gestures() {
+        let m = verifier.match_capture(&g.point_patterns[0].points, None, false, true, 0);
+        assert_eq!(
+            m.gesture_name.as_deref(),
+            Some(g.name.as_str()),
+            "mouse template {} misclassified as {:?}",
+            g.name,
+            m.gesture_name
+        );
+    }
+
+    let chrome = WindowContext {
+        executable: "chrome.exe".into(),
+        class_name: "Chrome_WidgetWin_1".into(),
+        title: "Google - Chrome".into(),
+        is_fullscreen: false,
+    };
+    let office_webview = WindowContext {
+        executable: "msedgewebview2.exe".into(),
+        class_name: "Chrome_WidgetWin_1".into(),
+        title: "Office".into(),
+        is_fullscreen: false,
+    };
+
+    assert_eq!(am.find_action(&chrome, "L形").map(|a| a.name.as_str()), Some("关闭当前标签页"));
+    assert_eq!(am.find_action(&chrome, "反L形").map(|a| a.name.as_str()), Some("恢复关闭的标签页"));
+    assert_eq!(am.find_action(&chrome, "上右滑").map(|a| a.name.as_str()), Some("切换到下一个标签页"));
+    assert_eq!(am.find_action(&chrome, "下上滑").map(|a| a.name.as_str()), Some("强制刷新 (忽略缓存)"));
+    assert!(!gs_daemon::is_browser_executable(&office_webview.executable));
+    // Office WebView2 falls back to Global rule instead of browser close-tab
+    assert_eq!(am.find_action(&office_webview, "L形").map(|a| a.name.as_str()), Some("复制 (Ctrl+C)"));
+
+    let mut daemon = DaemonState::new(AppConfig::default(), gm, am);
+    let act = RecordingActuator::default();
+    let pt = Point2::new(640, 420);
+
+    // Chrome wheel up -> Ctrl+Shift+Tab; wheel down -> Ctrl+Tab
+    assert!(daemon.execute_mouse_wheel_step(true, &chrome, pt, 100, &act).is_some());
+    assert!(daemon.execute_mouse_wheel_step(false, &chrome, pt, 200, &act).is_some());
+    assert!(daemon.execute_mouse_rocker_back(&chrome, pt, 300, &act).is_some());
+
+    let hks = act.hotkeys.lock().unwrap();
+    assert_eq!(hks.len(), 3);
+    assert!(hks[0].control && hks[0].shift && hks[0].key_codes == [0x09]);
+    assert!(hks[1].control && !hks[1].shift && hks[1].key_codes == [0x09]);
+    assert!(hks[2].alt && hks[2].key_codes == [0x25]);
+    assert_eq!(act.focus_points.lock().unwrap().as_slice(), &[(640, 420), (640, 420), (640, 420)]);
 }

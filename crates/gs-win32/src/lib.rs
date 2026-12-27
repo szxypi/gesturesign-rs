@@ -12,11 +12,19 @@ pub mod actuator;
 mod actuator_win;
 pub mod input;
 pub mod ipc;
+pub mod mouse_hook;
+pub mod trail_overlay;
 pub mod window;
 
 pub use actuator::Win32Actuator;
 pub use input::{
-    RawInputEvent, start_input_hooks, start_input_hooks_notified, stop_input_hooks,
+    RawInputEvent, set_mouse_hook_runtime, start_input_hooks, start_input_hooks_notified,
+    stop_input_hooks,
 };
 pub use ipc::{IpcCommand, send_ipc_command, start_ipc_server};
-pub use window::{foreground_window_context, is_xbox_fullscreen_active, window_context_at_point};
+pub use mouse_hook::MouseHookConfig;
+pub use trail_overlay::{hide_trail_overlay, update_trail_overlay};
+pub use window::{
+    focus_root_window_at_point, foreground_window_context, is_xbox_fullscreen_active,
+    window_context_at_point,
+};

@@ -7,7 +7,7 @@ use gs_core::{
 };
 use gs_daemon::DaemonState;
 use gs_i18n::{LocaleInfo, Translator};
-use gs_win32::{IpcCommand, send_ipc_command};
+use gs_win32::{IpcCommand, send_ipc_command, set_mouse_hook_runtime};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -129,6 +129,8 @@ pub struct UiState {
     pub hovered_pie_wedge: Option<usize>,
     /// Active text input focus target (`Search`, `DraftName`, `BatchIgnored`).
     pub active_input: Option<ActiveTextInput>,
+    /// Window under cursor captured when the active mouse gesture began.
+    pub active_mouse_window: Option<gs_core::WindowContext>,
 }
 
 /// Identifies which text field receives keyboard typing.
@@ -198,6 +200,7 @@ impl UiState {
         let translator = Translator::for_locale(&config.language, locales_dir.as_deref());
         let available_locales = Translator::available_locales(locales_dir.as_deref());
         let daemon = DaemonState::new(config.clone(), gestures.clone(), apps.clone());
+        set_mouse_hook_runtime(&config, &apps);
 
         Self {
             data_dir,
@@ -229,6 +232,7 @@ impl UiState {
             status_banner: None,
             hovered_pie_wedge: None,
             active_input: None,
+            active_mouse_window: None,
         }
     }
 
@@ -246,7 +250,8 @@ impl UiState {
     pub fn sync_config(&mut self) {
         self.data_dir = AppConfig::resolve_data_dir(self.config.data_location);
         let _ = self.config.save_atomic(&self.data_dir.join("GestureSign.rs.json"));
-        self.daemon.config = self.config.clone();
+        self.daemon.apply_config(self.config.clone());
+        set_mouse_hook_runtime(&self.config, &self.apps);
         let _ = send_ipc_command(&IpcCommand::LoadConfiguration);
         self.status_banner = Some("设置已保存".into());
     }
@@ -270,6 +275,7 @@ impl UiState {
             let _ = std::fs::write(self.data_dir.join("Actions.gsa"), act_json);
         }
         self.daemon.apps = self.apps.clone();
+        set_mouse_hook_runtime(&self.config, &self.apps);
         let _ = send_ipc_command(&IpcCommand::LoadApplications);
     }
 
@@ -399,9 +405,10 @@ impl UiState {
         {
             self.apps = am;
         }
-        self.daemon.config = self.config.clone();
+        self.daemon.apply_config(self.config.clone());
         self.daemon.gestures = self.gestures.clone();
         self.daemon.apps = self.apps.clone();
+        set_mouse_hook_runtime(&self.config, &self.apps);
     }
 
     /// Switches active language and rebuilds [`Translator`].
@@ -421,8 +428,9 @@ mod tests {
     fn ui_state_defaults_theme_and_empty_pad_guard() {
         let mut state = UiState::load();
         assert_eq!(NavTab::all().len(), 9);
-        assert!(state.gestures.gestures().len() >= 20);
-        assert!(state.apps.rules.len() >= 4);
+        assert!(state.gestures.gestures().len() >= 40);
+        assert!(state.gestures.gestures().iter().any(|g| g.name == "L形" && g.point_patterns[0].points.len() == 1));
+        assert!(state.apps.rules.iter().any(|r| r.name == "Google Chrome 浏览器"));
         assert!(!state.radial_menus.menus.is_empty());
 
         // Mouse-first & Light theme defaults

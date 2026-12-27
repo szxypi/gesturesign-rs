@@ -18,8 +18,8 @@ use gpui::{
 use gs_core::TipTapContact;
 use gs_daemon::CaptureMode;
 use gs_win32::{
-    IpcCommand, RawInputEvent, Win32Actuator, start_input_hooks_notified, start_ipc_server,
-    stop_input_hooks, window_context_at_point,
+    IpcCommand, RawInputEvent, Win32Actuator, hide_trail_overlay, start_input_hooks_notified,
+    start_ipc_server, stop_input_hooks, update_trail_overlay, window_context_at_point,
 };
 use shell::GestureSignShell;
 use state::{NavTab, UiState};
@@ -43,6 +43,7 @@ fn now_ms() -> i64 {
 }
 
 fn teardown_runtime(cx: &mut App) {
+    hide_trail_overlay();
     stop_input_hooks();
     if let Some(tray) = cx.try_global::<SystemTrayHandle>() {
         tray.shutdown();
@@ -125,6 +126,45 @@ fn sync_tray_recognition_check(cx: &App, enabled: bool) {
     }
 }
 
+fn parse_trail_argb(hex_str: &str) -> u32 {
+    let clean = hex_str.trim().trim_start_matches('#');
+    if clean.len() == 8
+        && let Ok(rgba) = u32::from_str_radix(clean, 16)
+    {
+        let r = (rgba >> 24) & 0xff;
+        let g = (rgba >> 16) & 0xff;
+        let b = (rgba >> 8) & 0xff;
+        let a = rgba & 0xff;
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+    0xDD00_BFFF
+}
+
+fn render_mouse_trail_hud(state: &mut UiState, tail: Option<gs_core::Point2>) {
+    if !state.config.show_gesture_action_hint {
+        return;
+    }
+    let Some(first_stroke) = state.daemon.capture.strokes.first() else {
+        return;
+    };
+    let mut pts = first_stroke.clone();
+    if let Some(t) = tail
+        && pts.last().copied() != Some(t)
+    {
+        pts.push(t);
+    }
+    let win = state.active_mouse_window.clone().unwrap_or_default();
+    let label = state
+        .daemon
+        .preview_mouse_gesture(std::slice::from_ref(&pts), &win)
+        .map(|(g, act)| match act {
+            Some(a) => format!("{g} · {a}"),
+            None => g,
+        });
+    let argb = parse_trail_argb(&state.config.visual_feedback_color);
+    update_trail_overlay(&pts, argb, state.config.visual_feedback_width, label.as_deref());
+}
+
 fn handle_raw_input(
     ev: RawInputEvent,
     shell_entity: &Entity<GestureSignShell>,
@@ -137,17 +177,22 @@ fn handle_raw_input(
         match ev {
             RawInputEvent::MouseDown { button, point } => {
                 if button == shell.state.config.mouse_gesture_button {
+                    shell.state.active_mouse_window = Some(window_context_at_point(point.x, point.y));
                     shell.state.daemon.capture.begin_mouse(button, point, ts);
+                    render_mouse_trail_hud(&mut shell.state, None);
                 }
             }
             RawInputEvent::MouseMove { point } => {
                 shell.state.daemon.capture.push_mouse_point(point, ts);
+                render_mouse_trail_hud(&mut shell.state, Some(point));
             }
             RawInputEvent::MouseUp { button, point } => {
+                hide_trail_overlay();
+                let win_opt = shell.state.active_mouse_window.take();
                 if let Some(strokes) = shell.state.daemon.capture.finish_mouse(button)
                     && strokes.first().is_some_and(|s| s.len() >= 2)
                 {
-                    let win = window_context_at_point(point.x, point.y);
+                    let win = win_opt.unwrap_or_else(|| window_context_at_point(point.x, point.y));
                     let outcome = shell.state.daemon.process_completed_strokes(
                         &strokes,
                         &win,
@@ -159,6 +204,45 @@ fn handle_raw_input(
                         dirty = true;
                     }
                 }
+            }
+            RawInputEvent::MouseRockerBack { point } => {
+                hide_trail_overlay();
+                shell.state.daemon.capture.cancel();
+                let win = shell
+                    .state
+                    .active_mouse_window
+                    .take()
+                    .unwrap_or_else(|| window_context_at_point(point.x, point.y));
+                if shell
+                    .state
+                    .daemon
+                    .execute_mouse_rocker_back(&win, point, ts.max(0) as u64, actuator)
+                    .is_some()
+                {
+                    dirty = true;
+                }
+            }
+            RawInputEvent::MouseWheelStep { up, point } => {
+                hide_trail_overlay();
+                shell.state.daemon.capture.cancel();
+                let win = shell
+                    .state
+                    .active_mouse_window
+                    .clone()
+                    .unwrap_or_else(|| window_context_at_point(point.x, point.y));
+                if shell
+                    .state
+                    .daemon
+                    .execute_mouse_wheel_step(up, &win, point, ts.max(0) as u64, actuator)
+                    .is_some()
+                {
+                    dirty = true;
+                }
+            }
+            RawInputEvent::MouseCancel => {
+                hide_trail_overlay();
+                shell.state.active_mouse_window = None;
+                shell.state.daemon.capture.cancel();
             }
             RawInputEvent::GlobalHotkey { .. } => {
                 shell.state.show_pie_overlay = !shell.state.show_pie_overlay;

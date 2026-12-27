@@ -16,13 +16,33 @@ pub fn render(shell: &GestureSignShell, cx: &mut Context<GestureSignShell>) -> A
         (MouseButton::XButton1, "侧键 1 (后退)"),
         (MouseButton::XButton2, "侧键 2 (前进)"),
     ];
-    let mut mouse_row = div().flex().flex_wrap().gap(px(8.0));
+    let mut mouse_row = div().flex().flex_wrap().items_center().gap(px(8.0));
     for (idx, (btn, label)) in mouse_buttons.into_iter().enumerate() {
         let active = state.config.mouse_gesture_button == btn;
         mouse_row = mouse_row.child(
             action_btn(("mb", idx), label, active, theme).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.state.config.mouse_gesture_button = btn;
+                    this.state.sync_config();
+                    cx.notify();
+                },
+            )),
+        );
+    }
+
+    let drag_thresholds = [(6, "敏锐 6px"), (8, "均衡 8px (默认)"), (14, "防抖 14px")];
+    let mut drag_row = div().flex().flex_wrap().items_center().gap(px(8.0)).child(
+        div()
+            .text_size(px(theme.meta_px()))
+            .text_color(theme.muted)
+            .child("起手拖曳阈值（低于阈值还原普通点击菜单）："),
+    );
+    for (idx, (px_val, label)) in drag_thresholds.into_iter().enumerate() {
+        let active = state.config.mouse_drag_threshold == px_val;
+        drag_row = drag_row.child(
+            action_btn(("mthresh", idx), label, active, theme).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.state.config.mouse_drag_threshold = px_val;
                     this.state.sync_config();
                     cx.notify();
                 },
@@ -109,6 +129,61 @@ pub fn render(shell: &GestureSignShell, cx: &mut Context<GestureSignShell>) -> A
                         .child("鼠标手势触发键与过滤策略（默认以鼠标操作为主）"),
                 )
                 .child(mouse_row)
+                .child(drag_row)
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(10.0))
+                        .child(
+                            toggle_row(
+                                "opt-rocker",
+                                "摇杆快捷手势（按住右键 + 点左键后退）",
+                                "在 Chrome / Edge / 资源管理器中无需滑动轨迹即可快速后退",
+                                state.config.mouse_rocker_enabled,
+                                theme,
+                            )
+                            .flex_1()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.config.mouse_rocker_enabled =
+                                    !this.state.config.mouse_rocker_enabled;
+                                this.state.sync_config();
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            toggle_row(
+                                "opt-wheel-tab",
+                                "按住右键 + 滚轮切标签 / 调音量",
+                                "在 Chrome / Edge / Firefox 内滚动切换标签页，其余窗口平滑调节音量",
+                                state.config.mouse_wheel_tab_switch,
+                                theme,
+                            )
+                            .flex_1()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.config.mouse_wheel_tab_switch =
+                                    !this.state.config.mouse_wheel_tab_switch;
+                                this.state.sync_config();
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            toggle_row(
+                                "opt-trail-hud",
+                                "鼠标手势实时轨迹与动作提示浮层",
+                                "按住右键滑动时在屏幕绘出流畅轨迹并即时预览匹配的动作名",
+                                state.config.show_gesture_action_hint,
+                                theme,
+                            )
+                            .flex_1()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.config.show_gesture_action_hint =
+                                    !this.state.config.show_gesture_action_hint;
+                                this.state.sync_config();
+                                cx.notify();
+                            })),
+                        ),
+                )
                 .child(
                     div()
                         .flex()

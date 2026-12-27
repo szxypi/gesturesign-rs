@@ -5,7 +5,10 @@ use gs_core::{
     AppConfig, ApplicationManager, GestureManager, IntentFeatures, IntentFrame, IntentModel,
     IntentPoint, IntentSample, IntentTrace, Point2, TouchPadTipTapRecognizer, WindowContext,
 };
-use gs_plugins::{CommandContext, ExecutionReport, PlatformActuator, execute_command_chain};
+use gs_plugins::{
+    CommandContext, ExecutionReport, HotKeySettings, PlatformActuator, VolumeMethod,
+    execute_command_chain,
+};
 use std::collections::VecDeque;
 
 /// Bounded diagnostic log entry emitted by the daemon.
@@ -108,6 +111,168 @@ impl DaemonState {
             timestamp_ms,
             message: message.into(),
         });
+    }
+
+    /// Synchronizes runtime config and capture thresholds.
+    pub fn apply_config(&mut self, config: AppConfig) {
+        self.capture.min_point_distance = config.minimum_point_distance.max(4);
+        self.capture.mode = if config.recognition_enabled {
+            CaptureMode::Normal
+        } else {
+            CaptureMode::UserDisabled
+        };
+        self.config = config;
+    }
+
+    /// Previews `(gesture_name, bound_action_name)` while dragging mouse strokes.
+    #[must_use]
+    pub fn preview_mouse_gesture(
+        &mut self,
+        strokes: &[Vec<Point2>],
+        win: &WindowContext,
+    ) -> Option<(String, Option<String>)> {
+        if self.capture.mode == CaptureMode::UserDisabled
+            || ((self.config.ignore_fullscreen || self.config.ignore_fullscreen_video)
+                && win.is_fullscreen)
+            || strokes.first().is_none_or(|s| s.len() < 2)
+        {
+            return None;
+        }
+        if self
+            .apps
+            .resolve_indices_for_window(win, &mut self.scratch_rule_indices)
+            .is_some()
+        {
+            return None;
+        }
+
+        let mut preferred = std::collections::HashSet::new();
+        for &idx in &self.scratch_rule_indices {
+            for act in &self.apps.rules[idx].actions {
+                if act.is_enabled && !act.gesture_name.is_empty() {
+                    preferred.insert(act.gesture_name.clone());
+                }
+            }
+        }
+        let gest_name = if preferred.is_empty() {
+            let m = self.gestures.match_capture(
+                strokes,
+                None,
+                self.config.is_order_by_location,
+                true,
+                0,
+            );
+            m.gesture_name?
+        } else {
+            self.gestures.preview_preferred(
+                strokes,
+                &preferred,
+                68.0,
+                self.config.is_order_by_location,
+            )?
+        };
+
+        let action_name = self.scratch_rule_indices.iter().find_map(|&idx| {
+            self.apps.rules[idx]
+                .actions
+                .iter()
+                .find(|a| a.is_enabled && a.gesture_name.eq_ignore_ascii_case(&gest_name))
+                .map(|a| a.name.clone())
+        });
+        Some((gest_name, action_name))
+    }
+
+    /// Executes Rocker Back (`Hold Trigger + Left Click` -> `Alt+Left`) unless suppressed/ignored.
+    pub fn execute_mouse_rocker_back(
+        &mut self,
+        win: &WindowContext,
+        point: Point2,
+        now_ms: u64,
+        actuator: &dyn PlatformActuator,
+    ) -> Option<String> {
+        if !self.config.mouse_rocker_enabled
+            || self.capture.mode == CaptureMode::UserDisabled
+            || ((self.config.ignore_fullscreen || self.config.ignore_fullscreen_video)
+                && win.is_fullscreen)
+            || self
+                .apps
+                .resolve_indices_for_window(win, &mut self.scratch_rule_indices)
+                .is_some()
+        {
+            return None;
+        }
+        let _ = actuator.focus_window_at((point.x, point.y));
+        let res = actuator.send_hotkey(&HotKeySettings {
+            alt: true,
+            key_codes: vec![0x25], // VK_LEFT
+            ..Default::default()
+        });
+        if res.is_ok() {
+            self.executed_actions += 1;
+            let msg = "摇杆手势：后退 (Alt+Left)".to_string();
+            self.log_event(now_ms as i64, msg.clone());
+            Some(msg)
+        } else {
+            None
+        }
+    }
+
+    /// Executes `Hold Trigger + Wheel` (switch browser tabs in Chrome/Edge/Firefox; adjust volume globally).
+    pub fn execute_mouse_wheel_step(
+        &mut self,
+        up: bool,
+        win: &WindowContext,
+        point: Point2,
+        now_ms: u64,
+        actuator: &dyn PlatformActuator,
+    ) -> Option<String> {
+        if !self.config.mouse_wheel_tab_switch
+            || self.capture.mode == CaptureMode::UserDisabled
+            || ((self.config.ignore_fullscreen || self.config.ignore_fullscreen_video)
+                && win.is_fullscreen)
+            || self
+                .apps
+                .resolve_indices_for_window(win, &mut self.scratch_rule_indices)
+                .is_some()
+        {
+            return None;
+        }
+        if is_browser_executable(&win.executable) {
+            let _ = actuator.focus_window_at((point.x, point.y));
+            let res = actuator.send_hotkey(&HotKeySettings {
+                control: true,
+                shift: up,
+                key_codes: vec![0x09], // VK_TAB
+                ..Default::default()
+            });
+            if res.is_ok() {
+                self.executed_actions += 1;
+                let msg = if up {
+                    "滚轮手势：浏览器上一标签页".to_string()
+                } else {
+                    "滚轮手势：浏览器下一标签页".to_string()
+                };
+                self.log_event(now_ms as i64, msg.clone());
+                return Some(msg);
+            }
+            return None;
+        }
+        let method = if up {
+            VolumeMethod::VolumeUp
+        } else {
+            VolumeMethod::VolumeDown
+        };
+        if actuator.adjust_volume(method, 4).is_ok() {
+            self.executed_actions += 1;
+            let msg = if up {
+                "滚轮手势：音量 +4%".to_string()
+            } else {
+                "滚轮手势：音量 -4%".to_string()
+            };
+            self.log_event(now_ms as i64, msg.clone());
+            return Some(msg);
+        }
+        None
     }
 
     /// Returns current daemon health snapshot.
@@ -309,11 +474,18 @@ fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-fn is_browser_executable(exe: &str) -> bool {
+/// Returns `true` when `exe` is a desktop web browser (excluding Office WebView2 host).
+#[must_use]
+pub fn is_browser_executable(exe: &str) -> bool {
     if contains_ascii_ci(exe, b"msedgewebview2") {
         return false;
     }
-    contains_ascii_ci(exe, b"msedge")
-        || contains_ascii_ci(exe, b"chrome")
+    contains_ascii_ci(exe, b"chrome")
+        || contains_ascii_ci(exe, b"chromium")
+        || contains_ascii_ci(exe, b"msedge")
         || contains_ascii_ci(exe, b"firefox")
+        || contains_ascii_ci(exe, b"brave")
+        || contains_ascii_ci(exe, b"vivaldi")
+        || contains_ascii_ci(exe, b"opera")
+        || contains_ascii_ci(exe, b"arc")
 }

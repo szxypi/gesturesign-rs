@@ -50,6 +50,10 @@ pub trait PlatformActuator {
     fn media_command(&self, kind: PluginKind) -> Result<(), String>;
     /// Controls active window (`Activate`, `Minimize`, `MaximizeRestore`, `Topmost`, `NextApp`, `PrevApp`).
     fn window_command(&self, kind: PluginKind) -> Result<(), String>;
+    /// Optionally focuses the root window at `point` before executing target-window hotkeys.
+    fn focus_window_at(&self, _point: (i32, i32)) -> Result<(), String> {
+        Ok(())
+    }
     /// Executes `SmartClose` (tab close on browsers, `Alt+F4` otherwise) or `SmartNewTab`.
     fn smart_browser_or_window(&self, kind: PluginKind, is_browser: bool) -> Result<(), String>;
     /// Shows a system notification banner.
@@ -118,6 +122,27 @@ pub fn execute_command_chain(
     let mut report = ExecutionReport::default();
     if !action.is_enabled {
         return report;
+    }
+
+    if action.activate_window != Some(false)
+        && !ctx.target_window.executable.is_empty()
+        && action.commands.iter().any(|c| {
+            c.is_enabled
+                && matches!(
+                    PluginKind::from_class_name(&c.plugin_class),
+                    PluginKind::HotKey
+                        | PluginKind::KeyDownKeyUp
+                        | PluginKind::SendKeystrokes
+                        | PluginKind::SmartClose
+                        | PluginKind::SmartNewTab
+                        | PluginKind::Minimize
+                        | PluginKind::MaximizeRestore
+                        | PluginKind::ToggleWindowTopmost
+                        | PluginKind::ActivateWindow
+                )
+        })
+    {
+        let _ = actuator.focus_window_at(ctx.start_point);
     }
 
     for cmd in &action.commands {

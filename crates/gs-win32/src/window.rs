@@ -2,7 +2,7 @@
 
 use gs_core::WindowContext;
 
-/// Resolves the window context at screen point `(x, y)` (falls back to foreground window).
+/// Resolves the root window context at screen point `(x, y)` (falls back to foreground window).
 #[must_use]
 pub fn window_context_at_point(x: i32, y: i32) -> WindowContext {
     #[cfg(windows)]
@@ -14,6 +14,14 @@ pub fn window_context_at_point(x: i32, y: i32) -> WindowContext {
         let _ = (x, y);
         WindowContext::default()
     }
+}
+
+/// Brings the root window at screen point `(x, y)` to the foreground (ignoring desktop shells).
+pub fn focus_root_window_at_point(x: i32, y: i32) {
+    #[cfg(windows)]
+    win_impl::focus_at_point(x, y);
+    #[cfg(not(windows))]
+    let _ = (x, y);
 }
 
 /// Resolves the current foreground window context.
@@ -55,8 +63,8 @@ mod win_impl {
         QueryFullProcessImageNameW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW,
-        GetWindowThreadProcessId, WindowFromPoint,
+        GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, SetForegroundWindow, WindowFromPoint,
     };
     use windows::core::PWSTR;
 
@@ -65,14 +73,43 @@ mod win_impl {
         inspect_hwnd(hwnd)
     }
 
-    pub fn window_at_point(x: i32, y: i32) -> WindowContext {
+    pub fn root_hwnd_at_point(x: i32, y: i32) -> HWND {
         let pt = POINT { x, y };
         let hwnd = unsafe { WindowFromPoint(pt) };
+        if hwnd.0.is_null() {
+            return unsafe { GetForegroundWindow() };
+        }
+        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        if root.0.is_null() { hwnd } else { root }
+    }
+
+    pub fn window_at_point(x: i32, y: i32) -> WindowContext {
+        let hwnd = root_hwnd_at_point(x, y);
         if hwnd.0.is_null() {
             foreground_window()
         } else {
             inspect_hwnd(hwnd)
         }
+    }
+
+    pub fn focus_at_point(x: i32, y: i32) {
+        let hwnd = root_hwnd_at_point(x, y);
+        if hwnd.0.is_null() {
+            return;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if hwnd == fg {
+            return;
+        }
+        let mut class_buf = [0_u16; 64];
+        let clen = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+        if clen > 0 {
+            let cname = String::from_utf16_lossy(&class_buf[..clen as usize]);
+            if matches!(cname.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
+                return;
+            }
+        }
+        let _ = unsafe { SetForegroundWindow(hwnd) };
     }
 
     pub fn check_xbox_shell() -> bool {

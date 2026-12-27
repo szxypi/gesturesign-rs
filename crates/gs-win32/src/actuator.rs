@@ -123,6 +123,11 @@ impl PlatformActuator for Win32Actuator {
         }
     }
 
+    fn focus_window_at(&self, point: (i32, i32)) -> Result<(), String> {
+        crate::window::focus_root_window_at_point(point.0, point.1);
+        Ok(())
+    }
+
     fn smart_browser_or_window(&self, kind: PluginKind, is_browser: bool) -> Result<(), String> {
         let mut hk = HotKeySettings::default();
         match (kind, is_browser) {

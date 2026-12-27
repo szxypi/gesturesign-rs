@@ -41,12 +41,21 @@ pub struct AppConfig {
     /// Visual trail stroke width in logical px (`1..=32`).
     #[serde(default = "default_trail_width")]
     pub visual_feedback_width: f32,
-    /// Display recognized action name HUD banner during capture.
-    #[serde(default)]
+    /// Display recognized action name HUD banner & live mouse trail during capture.
+    #[serde(default = "default_true")]
     pub show_gesture_action_hint: bool,
     /// Minimum Euclidean pixel delta before appending a captured sample.
     #[serde(default = "default_min_dist")]
     pub minimum_point_distance: i32,
+    /// Minimum drag distance (px) before a mouse hold becomes a gesture instead of a normal click.
+    #[serde(default = "default_drag_threshold")]
+    pub mouse_drag_threshold: i32,
+    /// Enable mouse rocker gestures (e.g., hold Right button + Left click = Back).
+    #[serde(default = "default_true")]
+    pub mouse_rocker_enabled: bool,
+    /// Enable holding mouse gesture button + wheel up/down to switch browser tabs / adjust volume.
+    #[serde(default = "default_true")]
+    pub mouse_wheel_tab_switch: bool,
     /// Order multi-finger strokes by start `(x, y)` globally.
     #[serde(default)]
     pub is_order_by_location: bool,
@@ -119,7 +128,10 @@ const fn default_trail_width() -> f32 {
     9.0
 }
 const fn default_min_dist() -> i32 {
-    20
+    10
+}
+const fn default_drag_threshold() -> i32 {
+    8
 }
 const fn default_mouse_button() -> MouseButton {
     MouseButton::Right
@@ -140,8 +152,11 @@ impl Default for AppConfig {
             recognition_enabled: true,
             visual_feedback_color: default_trail_color(),
             visual_feedback_width: default_trail_width(),
-            show_gesture_action_hint: false,
+            show_gesture_action_hint: true,
             minimum_point_distance: default_min_dist(),
+            mouse_drag_threshold: default_drag_threshold(),
+            mouse_rocker_enabled: true,
+            mouse_wheel_tab_switch: true,
             is_order_by_location: false,
             mouse_gesture_button: default_mouse_button(),
             touchscreen_edge_exclusion_pct: 0,
@@ -189,6 +204,7 @@ impl AppConfig {
         }
         self.visual_feedback_width = self.visual_feedback_width.clamp(1.0, 32.0);
         self.minimum_point_distance = self.minimum_point_distance.clamp(1, 200);
+        self.mouse_drag_threshold = self.mouse_drag_threshold.clamp(3, 40);
         self.touchscreen_edge_exclusion_pct = self.touchscreen_edge_exclusion_pct.min(20);
         if !self.touchpad_edge_width.is_finite() {
             self.touchpad_edge_width = default_edge_width();
