@@ -19,9 +19,9 @@ use gs_core::TipTapContact;
 use gs_daemon::CaptureMode;
 use gs_win32::{
     IpcCommand, RawInputEvent, Win32Actuator, ensure_process_dpi_aware, hide_trail_overlay,
-    monitor_metrics_at, monotonic_ms, reset_mouse_hook_state, scale_logical_px,
-    start_input_hooks_notified, start_ipc_server, stop_input_hooks, update_trail_overlay,
-    window_context_at_point,
+    monitor_metrics_at, monotonic_ms, replay_mouse_click, reset_mouse_hook_state,
+    scale_logical_px, start_input_hooks_notified, start_ipc_server, stop_input_hooks,
+    update_trail_overlay, window_context_at_point,
 };
 use shell::GestureSignShell;
 use state::{NavTab, UiState};
@@ -279,19 +279,27 @@ fn handle_raw_input_single(
                 hide_trail_overlay();
                 let win_opt = shell.state.active_mouse_window.take();
                 let dpi_pct = shell.state.daemon.capture.dpi_scale_pct;
-                if let Some(strokes) = shell.state.daemon.capture.finish_mouse(button)
-                    && has_valid_mouse_span(&strokes, dpi_pct)
-                {
-                    let win = win_opt.unwrap_or_else(|| window_context_at_point(point.x, point.y));
-                    let outcome = shell.state.daemon.process_completed_strokes(
-                        &strokes,
-                        &win,
-                        None,
-                        ts.max(0) as u64,
-                        actuator,
-                    );
-                    if outcome.gesture_name.is_some() {
-                        dirty = true;
+                if let Some(strokes) = shell.state.daemon.capture.finish_mouse(button) {
+                    if has_valid_mouse_span(&strokes, dpi_pct) {
+                        let win =
+                            win_opt.unwrap_or_else(|| window_context_at_point(point.x, point.y));
+                        let outcome = shell.state.daemon.process_completed_strokes(
+                            &strokes,
+                            &win,
+                            None,
+                            ts.max(0) as u64,
+                            actuator,
+                        );
+                        if outcome.gesture_name.is_some() {
+                            dirty = true;
+                        }
+                    } else {
+                        let click_pt = strokes
+                            .first()
+                            .and_then(|s| s.first())
+                            .copied()
+                            .unwrap_or(point);
+                        replay_mouse_click(button, click_pt);
                     }
                 }
             }

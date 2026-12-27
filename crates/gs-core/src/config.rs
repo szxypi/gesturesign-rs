@@ -116,6 +116,9 @@ pub struct AppConfig {
     /// Run daemon on Windows login.
     #[serde(default)]
     pub run_at_startup: bool,
+    /// Schema migration counter for non-destructive default action additions.
+    #[serde(default)]
+    pub defaults_version: u32,
 }
 
 const fn default_true() -> bool {
@@ -177,6 +180,7 @@ impl Default for AppConfig {
             intent_ai_veto: false,
             quick_actions_hotkey: default_quick_hotkey(),
             run_at_startup: false,
+            defaults_version: 1,
         }
     }
 }

@@ -149,6 +149,14 @@ pub fn reset_mouse_hook_state() {
     win_impl::post_reset_hook();
 }
 
+/// Enqueues a synthetic single click at `point` outside the gesture hook state machine.
+pub fn replay_mouse_click(button: MouseButton, point: Point2) {
+    #[cfg(windows)]
+    win_impl::enqueue_replay(button, point);
+    #[cfg(not(windows))]
+    let _ = (button, point);
+}
+
 /// Signals the background Win32 input hook thread to unhook and exit its message loop.
 pub fn stop_input_hooks() {
     #[cfg(windows)]
@@ -324,17 +332,17 @@ mod win_impl {
         if !check_window || !cfg.enabled {
             return (cfg, false);
         }
-        let (hwnd_raw, win) = window_context_for_hook(
+        let probe = window_context_for_hook(
             pt.x,
             pt.y,
             guard.need_title,
             guard.need_class,
         );
-        if hwnd_raw != 0 {
+        if probe.hwnd != 0 {
             let cached = IGNORE_CACHE.with(|cell| {
                 let entry = *cell.borrow();
                 (entry.epoch == guard.epoch
-                    && entry.hwnd == hwnd_raw
+                    && entry.hwnd == probe.hwnd
                     && now.saturating_sub(entry.checked_ms) <= IGNORE_CACHE_TTL_MS)
                     .then_some(entry.ignored)
             });
@@ -343,13 +351,14 @@ mod win_impl {
             }
         }
 
-        let ignored = (guard.ignore_fullscreen && win.is_fullscreen)
-            || guard.apps.is_window_ignored(&win);
-        if hwnd_raw != 0 {
+        let ignored = probe.is_shell_surface
+            || (guard.ignore_fullscreen && probe.context.is_fullscreen)
+            || guard.apps.is_window_ignored(&probe.context);
+        if probe.hwnd != 0 {
             IGNORE_CACHE.with(|cell| {
                 *cell.borrow_mut() = IgnoreCacheEntry {
                     epoch: guard.epoch,
-                    hwnd: hwnd_raw,
+                    hwnd: probe.hwnd,
                     checked_ms: now,
                     ignored,
                 };
@@ -358,7 +367,7 @@ mod win_impl {
         (cfg, ignored)
     }
 
-    fn enqueue_replay(button: MouseButton, pt: Point2) {
+    pub fn enqueue_replay(button: MouseButton, pt: Point2) {
         if let Ok(mut q) = replay_queue().lock() {
             q.push_back((button, pt));
         }

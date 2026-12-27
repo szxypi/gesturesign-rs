@@ -326,9 +326,9 @@ impl MouseHookMachine {
                 self.reset();
                 match phase {
                     Phase::Idle => HookDecision::PassThrough,
-                    Phase::PendingDown { .. } => HookDecision::ReplayClickAndSuppress {
+                    Phase::PendingDown { start, .. } => HookDecision::ReplayClickAndSuppress {
                         button: cfg.trigger_button,
-                        point,
+                        point: start,
                     },
                     Phase::Dragging { .. } => HookDecision::FinishDragAndSuppress {
                         button: cfg.trigger_button,
@@ -448,7 +448,7 @@ mod tests {
             ),
             HookDecision::ReplayClickAndSuppress {
                 button: MouseButton::Right,
-                point: Point2::new(103, 102)
+                point: Point2::new(100, 100)
             }
         );
 
@@ -786,7 +786,7 @@ mod tests {
             ),
             HookDecision::ReplayClickAndSuppress {
                 button: MouseButton::Right,
-                point: Point2::new(302, 301),
+                point: Point2::new(300, 300),
             }
         );
     }

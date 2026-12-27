@@ -71,6 +71,13 @@ const PRESETS: &[PresetEntry] = &[
         plugin: PluginKind::Volume,
         settings: r#"{"Method":0,"Percent":10}"#,
     },
+    PresetEntry {
+        title: "返回桌面 (Win+D)",
+        gesture: "左右滑",
+        category: "系统窗口",
+        plugin: PluginKind::HotKey,
+        settings: r#"{"Windows":true,"KeyCode":[68]}"#,
+    },
 ];
 
 /// Renders the Action Library & Preset Store page.

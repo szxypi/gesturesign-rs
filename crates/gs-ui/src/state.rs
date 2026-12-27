@@ -2,11 +2,13 @@
 
 use crate::theme::GsTheme;
 use gs_core::{
-    AppConfig, ApplicationManager, Gesture, GestureManager, IntentFrame, IntentLabel, IntentModel,
-    IntentPoint, IntentSample, Point2, PointPattern, RadialMenuStore,
+    Action, AppConfig, AppTargetKind, ApplicationManager, CommandSpec, Gesture, GestureManager,
+    IntentFrame, IntentLabel, IntentModel, IntentPoint, IntentSample, Point2, PointPattern,
+    RadialMenuStore,
 };
 use gs_daemon::DaemonState;
 use gs_i18n::{LocaleInfo, Translator};
+use gs_plugins::PluginKind;
 use gs_win32::{IpcCommand, send_ipc_command, set_mouse_hook_runtime};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -14,6 +16,7 @@ use std::sync::{Arc, Mutex};
 const DEFAULT_MOUSE_GESTURES_JSON: &str = include_str!("../../../assets/defaults/MouseGestures.gest");
 const DEFAULT_GESTURES_JSON: &str = include_str!("../../../assets/defaults/Gestures.gest");
 const DEFAULT_ACTIONS_JSON: &str = include_str!("../../../assets/defaults/MouseActions.gsa");
+const CURRENT_DEFAULTS_VERSION: u32 = 1;
 
 /// Primary navigation sections matching GestureSign V2 WinUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -155,18 +158,61 @@ fn default_mouse_first_gestures() -> GestureManager {
     merged
 }
 
+fn merge_v1_defaults(gestures: &mut GestureManager, apps: &mut ApplicationManager) -> (bool, bool) {
+    let mut gest_changed = false;
+    if !gestures.gestures().iter().any(|g| g.name == "左右滑")
+        && let Ok(mouse_defs) = GestureManager::from_json_str(DEFAULT_MOUSE_GESTURES_JSON)
+        && let Some(swipe) = mouse_defs.gestures().iter().find(|g| g.name == "左右滑")
+    {
+        gestures.upsert_gesture(swipe.clone());
+        gest_changed = true;
+    }
+
+    let mut apps_changed = false;
+    if let Some(global) = apps.rules.iter_mut().find(|r| r.kind == AppTargetKind::Global) {
+        let already_bound = global
+            .actions
+            .iter()
+            .any(|a| a.name == "返回桌面 (Win+D)" || a.gesture_name == "左右滑");
+        if !already_bound {
+            global.actions.push(Action {
+                name: "返回桌面 (Win+D)".into(),
+                gesture_name: "左右滑".into(),
+                condition: String::new(),
+                is_enabled: true,
+                activate_window: None,
+                commands: vec![CommandSpec {
+                    name: "返回桌面 (Win+D)".into(),
+                    plugin_class: PluginKind::HotKey.legacy_class_name().into(),
+                    plugin_filename: "GestureSign.CorePlugins.dll".into(),
+                    command_settings:
+                        r#"{"Windows": true, "Control": false, "Shift": false, "Alt": false, "KeyCode": [68], "SendByKeybdEvent": false}"#
+                            .into(),
+                    is_enabled: true,
+                }],
+                continuous_gesture: None,
+                ignored_devices: 0,
+            });
+            apps_changed = true;
+        }
+    }
+    (gest_changed, apps_changed)
+}
+
 impl UiState {
     /// Loads configuration, defaults, gestures, apps, radial menus, and locales.
     #[must_use]
     pub fn load() -> Self {
         let initial_cfg = AppConfig::default();
         let data_dir = AppConfig::resolve_data_dir(initial_cfg.data_location);
-        let config = AppConfig::load_or_default(&data_dir.join("GestureSign.rs.json"))
-            .unwrap_or(initial_cfg);
+        let cfg_path = data_dir.join("GestureSign.rs.json");
+        let cfg_on_disk = cfg_path.exists();
+        let mut config = AppConfig::load_or_default(&cfg_path).unwrap_or(initial_cfg);
         let data_dir = AppConfig::resolve_data_dir(config.data_location);
 
         let gestures_path = data_dir.join("Gestures.gest");
-        let gestures = if gestures_path.exists() {
+        let gest_on_disk = gestures_path.exists();
+        let mut gestures = if gest_on_disk {
             GestureManager::load_from_file(&gestures_path)
                 .unwrap_or_else(|_| default_mouse_first_gestures())
         } else {
@@ -174,13 +220,26 @@ impl UiState {
         };
 
         let actions_path = data_dir.join("Actions.gsa");
-        let apps = if actions_path.exists() {
+        let apps_on_disk = actions_path.exists();
+        let mut apps = if apps_on_disk {
             ApplicationManager::load_from_file(&actions_path).unwrap_or_else(|_| {
                 ApplicationManager::from_json_str(DEFAULT_ACTIONS_JSON).unwrap_or_default()
             })
         } else {
             ApplicationManager::from_json_str(DEFAULT_ACTIONS_JSON).unwrap_or_default()
         };
+
+        if (cfg_on_disk || apps_on_disk) && config.defaults_version < CURRENT_DEFAULTS_VERSION {
+            let (g_changed, a_changed) = merge_v1_defaults(&mut gestures, &mut apps);
+            config.defaults_version = CURRENT_DEFAULTS_VERSION;
+            if g_changed && gest_on_disk && let Ok(gj) = gestures.to_json_string() {
+                let _ = std::fs::write(&gestures_path, gj);
+            }
+            if a_changed && apps_on_disk && let Ok(aj) = apps.to_json_string() {
+                let _ = std::fs::write(&actions_path, aj);
+            }
+            let _ = config.save_atomic(&data_dir.join("GestureSign.rs.json"));
+        }
 
         let radial_menus = RadialMenuStore::load_or_default(&data_dir.join("RadialMenus.json"))
             .unwrap_or_default();
@@ -431,6 +490,12 @@ mod tests {
         assert!(state.gestures.gestures().len() >= 40);
         assert!(state.gestures.gestures().iter().any(|g| g.name == "L形" && g.point_patterns[0].points.len() == 1));
         assert!(state.apps.rules.iter().any(|r| r.name == "Google Chrome 浏览器"));
+        assert!(state.apps.rules.iter().any(|r| {
+            r.kind == AppTargetKind::Global
+                && r.actions
+                    .iter()
+                    .any(|a| a.name == "返回桌面 (Win+D)" && a.gesture_name == "左右滑")
+        }));
         assert!(!state.radial_menus.menus.is_empty());
 
         // Mouse-first & Light theme defaults

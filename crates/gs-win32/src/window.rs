@@ -2,6 +2,46 @@
 
 use gs_core::WindowContext;
 
+/// Fast hook-thread window probe result including desktop/taskbar shell bypass flag.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookWindowProbe {
+    /// Native root `HWND` handle value (`0` if unavailable).
+    pub hwnd: isize,
+    /// Resolved executable, class, title, and fullscreen status.
+    pub context: WindowContext,
+    /// True when the cursor is over the Windows Desktop, Taskbar, Start/Search shell, or open menu.
+    pub is_shell_surface: bool,
+}
+
+/// Returns `true` when `(class_name, executable)` belongs to the Windows Desktop wallpaper/icons,
+/// Taskbar, system tray overflow, active Win32 popup context menu, or Start/Search shell host
+/// (normal Explorer file windows like `CabinetWClass` return `false`).
+#[must_use]
+pub fn is_protected_shell_surface(class_name: &str, executable: &str) -> bool {
+    if class_name == "#32768" {
+        return true;
+    }
+    let is_explorer = executable.is_empty() || executable.eq_ignore_ascii_case("explorer.exe");
+    if is_explorer
+        && matches!(
+            class_name,
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "NotifyIconOverflowWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+        )
+    {
+        return true;
+    }
+    executable.eq_ignore_ascii_case("StartMenuExperienceHost.exe")
+        || executable.eq_ignore_ascii_case("ShellExperienceHost.exe")
+        || executable.eq_ignore_ascii_case("SearchHost.exe")
+        || executable.eq_ignore_ascii_case("SearchApp.exe")
+        || executable.eq_ignore_ascii_case("LockApp.exe")
+}
+
 /// Resolves the root window context at screen point `(x, y)` (falls back to foreground window).
 #[must_use]
 pub fn window_context_at_point(x: i32, y: i32) -> WindowContext {
@@ -16,22 +56,22 @@ pub fn window_context_at_point(x: i32, y: i32) -> WindowContext {
     }
 }
 
-/// Fast root-window metadata at `(x, y)` skipping cross-window title/class calls unless needed.
+/// Fast root-window metadata at `(x, y)` skipping cross-window title calls unless needed.
 #[must_use]
 pub fn window_context_for_hook(
     x: i32,
     y: i32,
     need_title: bool,
-    need_class: bool,
-) -> (isize, WindowContext) {
+    _need_class: bool,
+) -> HookWindowProbe {
     #[cfg(windows)]
     {
-        win_impl::window_for_hook(x, y, need_title, need_class)
+        win_impl::window_for_hook(x, y, need_title)
     }
     #[cfg(not(windows))]
     {
-        let _ = (x, y, need_title, need_class);
-        (0, WindowContext::default())
+        let _ = (x, y, need_title);
+        HookWindowProbe::default()
     }
 }
 
@@ -71,6 +111,7 @@ pub fn is_xbox_fullscreen_active() -> bool {
 
 #[cfg(windows)]
 mod win_impl {
+    use super::{HookWindowProbe, is_protected_shell_surface};
     use crate::display::ensure_thread_per_monitor_dpi;
     use gs_core::WindowContext;
     use std::path::Path;
@@ -114,17 +155,20 @@ mod win_impl {
         }
     }
 
-    pub fn window_for_hook(
-        x: i32,
-        y: i32,
-        need_title: bool,
-        need_class: bool,
-    ) -> (isize, WindowContext) {
+    pub fn window_for_hook(x: i32, y: i32, need_title: bool) -> HookWindowProbe {
         let hwnd = root_hwnd_at_point(x, y);
         if hwnd.0.is_null() {
-            return (0, WindowContext::default());
+            return HookWindowProbe::default();
         }
-        (hwnd.0 as isize, inspect_hwnd(hwnd, need_title, need_class))
+        // Always read class_name (local win32k metadata, never blocks on WM_GETTEXT) so
+        // Desktop/Taskbar/popup context menus pass straight through without lag or hijacking.
+        let context = inspect_hwnd(hwnd, need_title, true);
+        let is_shell_surface = is_protected_shell_surface(&context.class_name, &context.executable);
+        HookWindowProbe {
+            hwnd: hwnd.0 as isize,
+            context,
+            is_shell_surface,
+        }
     }
 
     pub fn focus_at_point(x: i32, y: i32) {
@@ -252,5 +296,32 @@ mod win_impl {
         }
         let mr = mi.rcMonitor;
         wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_shell_surfaces_spare_desktop_but_keep_explorer_windows() {
+        assert!(is_protected_shell_surface("Progman", "explorer.exe"));
+        assert!(is_protected_shell_surface("WorkerW", "explorer.exe"));
+        assert!(is_protected_shell_surface("Shell_TrayWnd", "explorer.exe"));
+        assert!(is_protected_shell_surface("Shell_SecondaryTrayWnd", "explorer.exe"));
+        assert!(is_protected_shell_surface("#32768", "notepad.exe"));
+        assert!(is_protected_shell_surface(
+            "Windows.UI.Core.CoreWindow",
+            "StartMenuExperienceHost.exe"
+        ));
+        assert!(is_protected_shell_surface(
+            "Windows.UI.Core.CoreWindow",
+            "SearchHost.exe"
+        ));
+
+        // Regular File Explorer folders & browsers remain gesture-enabled
+        assert!(!is_protected_shell_surface("CabinetWClass", "explorer.exe"));
+        assert!(!is_protected_shell_surface("ExploreWClass", "explorer.exe"));
+        assert!(!is_protected_shell_surface("Chrome_WidgetWin_1", "chrome.exe"));
     }
 }

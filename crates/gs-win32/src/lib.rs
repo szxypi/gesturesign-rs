@@ -24,13 +24,14 @@ pub use display::{
     scale_logical_px,
 };
 pub use input::{
-    RawInputEvent, reset_mouse_hook_state, set_mouse_hook_runtime, start_input_hooks,
-    start_input_hooks_notified, stop_input_hooks,
+    RawInputEvent, replay_mouse_click, reset_mouse_hook_state, set_mouse_hook_runtime,
+    start_input_hooks, start_input_hooks_notified, stop_input_hooks,
 };
 pub use ipc::{IpcCommand, send_ipc_command, start_ipc_server};
 pub use mouse_hook::MouseHookConfig;
 pub use trail_overlay::{hide_trail_overlay, update_trail_overlay};
 pub use window::{
-    focus_root_window_at_point, foreground_window_context, is_xbox_fullscreen_active,
-    window_context_at_point,
+    HookWindowProbe, focus_root_window_at_point, foreground_window_context,
+    is_protected_shell_surface, is_xbox_fullscreen_active, window_context_at_point,
+    window_context_for_hook,
 };

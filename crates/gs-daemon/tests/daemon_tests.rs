@@ -367,20 +367,37 @@ fn chrome_mouse_gestures_wheel_tab_switch_rocker_and_template_accuracy() {
     assert!(!gs_daemon::is_browser_executable(&office_webview.executable));
     // Office WebView2 falls back to Global rule instead of browser close-tab
     assert_eq!(am.find_action(&office_webview, "L形").map(|a| a.name.as_str()), Some("复制 (Ctrl+C)"));
+    // Show Desktop (Win+D) resolves globally inside Chrome and non-browser windows
+    assert_eq!(am.find_action(&chrome, "左右滑").map(|a| a.name.as_str()), Some("返回桌面 (Win+D)"));
+
+    let swipe_lr = gm
+        .gestures()
+        .iter()
+        .find(|g| g.name == "左右滑")
+        .unwrap()
+        .point_patterns[0]
+        .points
+        .clone();
 
     let mut daemon = DaemonState::new(AppConfig::default(), gm, am);
     let act = RecordingActuator::default();
     let pt = Point2::new(640, 420);
 
-    // Chrome wheel up -> Ctrl+Shift+Tab; wheel down -> Ctrl+Tab
+    // Chrome wheel up -> Ctrl+Shift+Tab; wheel down -> Ctrl+Tab; 左右滑 -> Win+D
     assert!(daemon.execute_mouse_wheel_step(true, &chrome, pt, 100, &act).is_some());
     assert!(daemon.execute_mouse_wheel_step(false, &chrome, pt, 200, &act).is_some());
     assert!(daemon.execute_mouse_rocker_back(&chrome, pt, 300, &act).is_some());
+    let desk = daemon.process_completed_strokes(&swipe_lr, &chrome, None, 400, &act);
+    assert_eq!(desk.action_name.as_deref(), Some("返回桌面 (Win+D)"));
 
     let hks = act.hotkeys.lock().unwrap();
-    assert_eq!(hks.len(), 3);
+    assert_eq!(hks.len(), 4);
     assert!(hks[0].control && hks[0].shift && hks[0].key_codes == [0x09]);
     assert!(hks[1].control && !hks[1].shift && hks[1].key_codes == [0x09]);
     assert!(hks[2].alt && hks[2].key_codes == [0x25]);
-    assert_eq!(act.focus_points.lock().unwrap().as_slice(), &[(640, 420), (640, 420), (640, 420)]);
+    assert!(hks[3].windows && hks[3].key_codes == [68]);
+    assert_eq!(
+        act.focus_points.lock().unwrap().as_slice(),
+        &[(640, 420), (640, 420), (640, 420), (200, 100)]
+    );
 }
