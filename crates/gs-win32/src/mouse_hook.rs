@@ -53,6 +53,9 @@ pub enum HookInput {
         /// True for RDP/remote-control injected mouse sessions (`LLMHF_INJECTED` or `SM_REMOTESESSION`),
         /// where OS `GetAsyncKeyState` hardware polling does not track virtual button holds.
         injected_source: bool,
+        /// True when the cursor starts on the Windows Desktop (`Progman`/`WorkerW`), applying a higher
+        /// right-click jitter floor so rapid desktop/icon right-clicks stay crisp and reliable.
+        desktop_surface: bool,
     },
     /// Pointer moved.
     Move {
@@ -160,6 +163,7 @@ enum Phase {
 
 const WHEEL_DETENT: i32 = 120;
 const MOVE_COALESCE_LOGICAL_PX: i32 = 4; // >= 4 DIP filters 1kHz–8kHz sensor micro-jitter
+const DESKTOP_DRAG_FLOOR_LOGICAL_PX: i32 = 14; // shields rapid Desktop/icon right-clicks from flick drags
 const UIPI_GRACE_MS: i64 = 40;
 
 #[inline]
@@ -182,6 +186,7 @@ pub struct MouseHookMachine {
     wheel_accum: i32,
     active_dpi_pct: u16,
     active_injected_source: bool,
+    active_desktop_surface: bool,
 }
 
 impl MouseHookMachine {
@@ -194,6 +199,7 @@ impl MouseHookMachine {
             wheel_accum: 0,
             active_dpi_pct: 100,
             active_injected_source: false,
+            active_desktop_surface: false,
         }
     }
 
@@ -204,6 +210,7 @@ impl MouseHookMachine {
         self.wheel_accum = 0;
         self.active_dpi_pct = 100;
         self.active_injected_source = false;
+        self.active_desktop_surface = false;
     }
 
     /// Returns `true` when trigger button is currently held in a gesture/pending phase.
@@ -250,6 +257,7 @@ impl MouseHookMachine {
                 chord_active,
                 dpi_scale_pct,
                 injected_source,
+                desktop_surface,
             } => {
                 if target_ignored || chord_active || self.is_active() {
                     return HookDecision::PassThrough;
@@ -258,6 +266,7 @@ impl MouseHookMachine {
                 self.rocker_left_swallow_up = false;
                 self.active_dpi_pct = dpi_scale_pct.clamp(100, 400);
                 self.active_injected_source = injected_source;
+                self.active_desktop_surface = desktop_surface;
                 self.phase = Phase::PendingDown {
                     start: point,
                     started_ms: now_ms,
@@ -276,7 +285,12 @@ impl MouseHookMachine {
                     }
                     let dx = i64::from(point.x - start.x);
                     let dy = i64::from(point.y - start.y);
-                    let thresh = scaled_px(cfg.drag_threshold_px.clamp(3, 40), self.active_dpi_pct);
+                    let logical_thresh = if self.active_desktop_surface {
+                        cfg.drag_threshold_px.clamp(3, 40).max(DESKTOP_DRAG_FLOOR_LOGICAL_PX)
+                    } else {
+                        cfg.drag_threshold_px.clamp(3, 40)
+                    };
+                    let thresh = scaled_px(logical_thresh, self.active_dpi_pct);
                     if dx * dx + dy * dy >= thresh * thresh {
                         self.phase = Phase::Dragging {
                             started_ms,
@@ -420,6 +434,7 @@ mod tests {
                     chord_active: false,
                     dpi_scale_pct: 100,
                     injected_source: false,
+                    desktop_surface: false,
                 },
                 cfg,
                 false
@@ -461,6 +476,7 @@ mod tests {
                     chord_active: false,
                     dpi_scale_pct: 100,
                     injected_source: false,
+                    desktop_surface: false,
                 },
                 cfg,
                 false
@@ -539,6 +555,7 @@ mod tests {
                     chord_active: true,
                     dpi_scale_pct: 100,
                     injected_source: false,
+                    desktop_surface: false,
                 },
                 cfg,
                 false
@@ -555,6 +572,7 @@ mod tests {
                     chord_active: false,
                     dpi_scale_pct: 100,
                     injected_source: false,
+                    desktop_surface: false,
                 },
                 cfg,
                 false
@@ -635,6 +653,7 @@ mod tests {
                     chord_active: false,
                     dpi_scale_pct: 200,
                     injected_source: false,
+                    desktop_surface: false,
                 },
                 cfg,
                 false
@@ -712,6 +731,7 @@ mod tests {
                     chord_active: false,
                     dpi_scale_pct: 100,
                     injected_source: true,
+                    desktop_surface: false,
                 },
                 cfg,
                 false
@@ -770,6 +790,7 @@ mod tests {
                     chord_active: false,
                     dpi_scale_pct: 100,
                     injected_source: true,
+                    desktop_surface: false,
                 },
                 cfg,
                 false
@@ -787,6 +808,86 @@ mod tests {
             HookDecision::ReplayClickAndSuppress {
                 button: MouseButton::Right,
                 point: Point2::new(300, 300),
+            }
+        );
+    }
+
+    #[test]
+    fn desktop_surface_raises_click_jitter_tolerance_and_keeps_gestures() {
+        let mut sm = MouseHookMachine::new();
+        let cfg = MouseHookConfig::default();
+
+        // Fast right-click on Desktop with 11px flick stays in PendingDown and replays exact origin
+        assert_eq!(
+            sm.handle(
+                HookInput::TriggerDown {
+                    point: Point2::new(400, 400),
+                    now_ms: 1000,
+                    chord_active: false,
+                    dpi_scale_pct: 100,
+                    injected_source: false,
+                    desktop_surface: true,
+                },
+                cfg,
+                false
+            ),
+            HookDecision::SuppressOnly
+        );
+        assert_eq!(
+            sm.handle(
+                HookInput::Move {
+                    point: Point2::new(411, 402),
+                    now_ms: 1012,
+                    trigger_physically_down: true,
+                },
+                cfg,
+                false
+            ),
+            HookDecision::PassThrough
+        );
+        assert_eq!(
+            sm.handle(
+                HookInput::TriggerUp {
+                    point: Point2::new(411, 402),
+                },
+                cfg,
+                false
+            ),
+            HookDecision::ReplayClickAndSuppress {
+                button: MouseButton::Right,
+                point: Point2::new(400, 400),
+            }
+        );
+
+        // Deliberate >= 14px drag on Desktop initiates gesture normally
+        assert_eq!(
+            sm.handle(
+                HookInput::TriggerDown {
+                    point: Point2::new(400, 400),
+                    now_ms: 2000,
+                    chord_active: false,
+                    dpi_scale_pct: 100,
+                    injected_source: false,
+                    desktop_surface: true,
+                },
+                cfg,
+                false
+            ),
+            HookDecision::SuppressOnly
+        );
+        assert_eq!(
+            sm.handle(
+                HookInput::Move {
+                    point: Point2::new(425, 400),
+                    now_ms: 2020,
+                    trigger_physically_down: true,
+                },
+                cfg,
+                false
+            ),
+            HookDecision::StartDrag {
+                start: Point2::new(400, 400),
+                current: Point2::new(425, 400),
             }
         );
     }

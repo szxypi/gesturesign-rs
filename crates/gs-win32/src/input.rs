@@ -175,7 +175,7 @@ mod win_impl {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::{Mutex, OnceLock};
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
@@ -193,14 +193,15 @@ mod win_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetMessageW, GetSystemMetrics, HHOOK, HWND_MESSAGE, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
-        PostMessageW, PostQuitMessage, RegisterClassW, SM_SWAPBUTTON, SetCursorPos,
+        FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+        GetSystemMetrics, HHOOK, HWND_MESSAGE, IsWindowVisible, LLMHF_INJECTED, MSG,
+        MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage, RegisterClassW, SM_SWAPBUTTON, SetCursorPos,
         SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_CLOSE,
         WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
         WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
     };
-    use windows::core::PCWSTR;
+    use windows::core::{HSTRING, PCWSTR};
 
     const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
     const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
@@ -218,6 +219,7 @@ mod win_impl {
         hwnd: isize,
         checked_ms: i64,
         ignored: bool,
+        desktop: bool,
     }
 
     static HOOK_TX: OnceLock<Mutex<Sender<RawInputEvent>>> = OnceLock::new();
@@ -234,8 +236,37 @@ mod win_impl {
                 hwnd: 0,
                 checked_ms: 0,
                 ignored: false,
+                desktop: false,
             })
         };
+    }
+
+    fn has_open_popup_menu() -> bool {
+        let classic_cls = HSTRING::from("#32768");
+        if let Ok(menu) = unsafe { FindWindowW(PCWSTR(classic_cls.as_ptr()), PCWSTR::null()) }
+            && !menu.0.is_null()
+            && unsafe { IsWindowVisible(menu) }.as_bool()
+        {
+            return true;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.0.is_null() {
+            let mut cls = [0_u16; 64];
+            let len = unsafe { GetClassNameW(fg, &mut cls) };
+            if len > 0 {
+                let name = String::from_utf16_lossy(&cls[..len as usize]);
+                if matches!(
+                    name.as_str(),
+                    "#32768"
+                        | "Xaml_WindowedPopupClass"
+                        | "Microsoft.UI.Content.PopupWindowSiteBridge"
+                        | "PopupHost"
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn now_ms() -> i64 {
@@ -324,13 +355,16 @@ mod win_impl {
         pt: Point2,
         now: i64,
         check_window: bool,
-    ) -> (MouseHookConfig, bool) {
+    ) -> (MouseHookConfig, bool, bool) {
         let Ok(guard) = policy_lock().read() else {
-            return (MouseHookConfig::default(), false);
+            return (MouseHookConfig::default(), false, false);
         };
         let cfg = guard.config;
         if !check_window || !cfg.enabled {
-            return (cfg, false);
+            return (cfg, false, false);
+        }
+        if has_open_popup_menu() {
+            return (cfg, true, false);
         }
         let probe = window_context_for_hook(
             pt.x,
@@ -344,16 +378,17 @@ mod win_impl {
                 (entry.epoch == guard.epoch
                     && entry.hwnd == probe.hwnd
                     && now.saturating_sub(entry.checked_ms) <= IGNORE_CACHE_TTL_MS)
-                    .then_some(entry.ignored)
+                    .then_some((entry.ignored, entry.desktop))
             });
-            if let Some(ign) = cached {
-                return (cfg, ign);
+            if let Some((ign, desk)) = cached {
+                return (cfg, ign, desk);
             }
         }
 
         let ignored = probe.is_shell_surface
             || (guard.ignore_fullscreen && probe.context.is_fullscreen)
             || guard.apps.is_window_ignored(&probe.context);
+        let desktop = !ignored && probe.is_desktop_surface;
         if probe.hwnd != 0 {
             IGNORE_CACHE.with(|cell| {
                 *cell.borrow_mut() = IgnoreCacheEntry {
@@ -361,10 +396,11 @@ mod win_impl {
                     hwnd: probe.hwnd,
                     checked_ms: now,
                     ignored,
+                    desktop,
                 };
             });
         }
-        (cfg, ignored)
+        (cfg, ignored, desktop)
     }
 
     pub fn enqueue_replay(button: MouseButton, pt: Point2) {
@@ -393,7 +429,13 @@ mod win_impl {
             let Some((button, pt)) = item else {
                 break;
             };
-            let _ = unsafe { SetCursorPos(pt.x, pt.y) };
+            let mut cur = POINT::default();
+            let need_warp = !unsafe { GetCursorPos(&mut cur) }.is_ok()
+                || (cur.x - pt.x).abs() > 1
+                || (cur.y - pt.y).abs() > 1;
+            if need_warp {
+                let _ = unsafe { SetCursorPos(pt.x, pt.y) };
+            }
             let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
             let (down_flag, up_flag, data) = match button {
                 MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0_u32),
@@ -600,6 +642,7 @@ mod win_impl {
         info: &MSLLHOOKSTRUCT,
         trigger: MouseButton,
         now: i64,
+        desktop_surface: bool,
     ) -> Option<HookInput> {
         let pt = Point2::new(info.pt.x, info.pt.y);
         match wparam {
@@ -631,6 +674,7 @@ mod win_impl {
                     chord_active: is_chord_active(trigger),
                     dpi_scale_pct: mon.dpi_scale_pct,
                     injected_source: (info.flags & LLMHF_INJECTED) != 0 || mon.is_remote_session,
+                    desktop_surface,
                 })
             }
             WM_RBUTTONUP if trigger == MouseButton::Right => Some(HookInput::TriggerUp { point: pt }),
@@ -642,6 +686,7 @@ mod win_impl {
                     chord_active: is_chord_active(trigger),
                     dpi_scale_pct: mon.dpi_scale_pct,
                     injected_source: (info.flags & LLMHF_INJECTED) != 0 || mon.is_remote_session,
+                    desktop_surface,
                 })
             }
             WM_MBUTTONUP if trigger == MouseButton::Middle => {
@@ -661,6 +706,7 @@ mod win_impl {
                         chord_active: is_chord_active(trigger),
                         dpi_scale_pct: mon.dpi_scale_pct,
                         injected_source: (info.flags & LLMHF_INJECTED) != 0 || mon.is_remote_session,
+                        desktop_surface,
                     }
                 })
             }
@@ -689,9 +735,10 @@ mod win_impl {
                 let msg_id = wparam.0 as u32;
                 let now = now_ms();
                 let is_down = matches!(msg_id, WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN);
-                let (cfg, fast_skip) = snapshot_config_and_ignored(pt, now, is_down);
+                let (cfg, fast_skip, desktop_surface) = snapshot_config_and_ignored(pt, now, is_down);
                 if !fast_skip
-                    && let Some(ev) = classify_hook_input(msg_id, info, cfg.trigger_button, now)
+                    && let Some(ev) =
+                        classify_hook_input(msg_id, info, cfg.trigger_button, now, desktop_surface)
                 {
                     let decision =
                         HOOK_MACHINE.with(|cell| cell.borrow_mut().handle(ev, cfg, fast_skip));

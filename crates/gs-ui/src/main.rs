@@ -174,7 +174,11 @@ fn render_mouse_trail_hud(state: &mut UiState, tail: Option<gs_core::Point2>) {
     update_trail_overlay(&pts, argb, state.config.visual_feedback_width, label.as_deref());
 }
 
-fn has_valid_mouse_span(strokes: &[Vec<gs_core::Point2>], dpi_scale_pct: u16) -> bool {
+fn has_valid_mouse_span(
+    strokes: &[Vec<gs_core::Point2>],
+    dpi_scale_pct: u16,
+    drag_threshold_px: i32,
+) -> bool {
     let Some(s) = strokes.first() else {
         return false;
     };
@@ -190,7 +194,7 @@ fn has_valid_mouse_span(strokes: &[Vec<gs_core::Point2>], dpi_scale_pct: u16) ->
     }
     let dx = i64::from(max_x - min_x);
     let dy = i64::from(max_y - min_y);
-    let min_span = i64::from(scale_logical_px(14, dpi_scale_pct));
+    let min_span = i64::from(scale_logical_px(drag_threshold_px.clamp(3, 40), dpi_scale_pct));
     dx * dx + dy * dy >= min_span * min_span
 }
 
@@ -279,8 +283,9 @@ fn handle_raw_input_single(
                 hide_trail_overlay();
                 let win_opt = shell.state.active_mouse_window.take();
                 let dpi_pct = shell.state.daemon.capture.dpi_scale_pct;
+                let drag_thresh = shell.state.config.mouse_drag_threshold;
                 if let Some(strokes) = shell.state.daemon.capture.finish_mouse(button) {
-                    if has_valid_mouse_span(&strokes, dpi_pct) {
+                    if has_valid_mouse_span(&strokes, dpi_pct, drag_thresh) {
                         let win =
                             win_opt.unwrap_or_else(|| window_context_at_point(point.x, point.y));
                         let outcome = shell.state.daemon.process_completed_strokes(

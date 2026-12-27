@@ -19,9 +19,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, HWND_NOTOPMOST,
-    HWND_TOPMOST, IsZoomed, SM_SWAPBUTTON, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOMOVE,
-    SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow, WS_EX_TOPMOST,
+    GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowLongW,
+    HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed, SM_SWAPBUTTON, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow, WS_EX_TOPMOST,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -59,6 +59,14 @@ fn key_input(vk: u16, up: bool) -> INPUT {
 }
 
 pub fn send_hotkey(settings: &HotKeySettings) -> Result<(), String> {
+    if settings.alt
+        && !settings.control
+        && !settings.windows
+        && settings.key_codes == [0x73]
+        && is_foreground_desktop_or_shell()
+    {
+        return Ok(());
+    }
     let mut mods = Vec::new();
     if settings.windows {
         mods.push(VK_LWIN.0);
@@ -319,9 +327,34 @@ pub fn send_media_vk(kind: PluginKind) -> Result<(), String> {
     })
 }
 
+fn is_foreground_desktop_or_shell() -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return false;
+    }
+    let mut cls = [0_u16; 96];
+    let len = unsafe { GetClassNameW(fg, &mut cls) };
+    if len <= 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&cls[..len as usize]);
+    crate::window::is_desktop_surface(&name, "")
+        || crate::window::is_protected_shell_surface(&name, "")
+}
+
 pub fn window_command(kind: PluginKind) -> Result<(), String> {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
+        return Ok(());
+    }
+    if matches!(
+        kind,
+        PluginKind::Minimize
+            | PluginKind::MaximizeRestore
+            | PluginKind::ToggleWindowTopmost
+            | PluginKind::ActivateWindow
+    ) && is_foreground_desktop_or_shell()
+    {
         return Ok(());
     }
     match kind {

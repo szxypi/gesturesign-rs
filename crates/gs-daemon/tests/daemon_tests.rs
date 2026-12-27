@@ -430,6 +430,19 @@ fn chrome_mouse_gestures_wheel_tab_switch_rocker_and_template_accuracy() {
     assert!(daemon.execute_mouse_wheel_step(true, &edge, pt, 60, &act).is_none());
     assert!(daemon.execute_mouse_rocker_back(&edge, pt, 70, &act).is_none());
 
+    // Windows Desktop (`Progman` / `WorkerW`) allows Global gestures (e.g. G形 opens/focuses Chrome)
+    let win_desktop = WindowContext {
+        executable: "explorer.exe".into(),
+        class_name: "Progman".into(),
+        title: "Program Manager".into(),
+        is_fullscreen: false,
+    };
+    let desktop_chrome = daemon.process_completed_strokes(&g_shape, &win_desktop, None, 80, &act);
+    assert_eq!(
+        desktop_chrome.action_name.as_deref(),
+        Some("打开或切换 Chrome 浏览器")
+    );
+
     // Chrome wheel up -> Ctrl+Shift+Tab; wheel down -> Ctrl+Tab; 左右滑 -> Win+D; G形 -> Chrome
     assert!(daemon.execute_mouse_wheel_step(true, &chrome, pt, 100, &act).is_some());
     assert!(daemon.execute_mouse_wheel_step(false, &chrome, pt, 200, &act).is_some());
@@ -441,7 +454,10 @@ fn chrome_mouse_gestures_wheel_tab_switch_rocker_and_template_accuracy() {
 
     assert_eq!(
         act.activated_apps.lock().unwrap().as_slice(),
-        &[("chrome.exe".to_owned(), String::new())]
+        &[
+            ("chrome.exe".to_owned(), String::new()),
+            ("chrome.exe".to_owned(), String::new()),
+        ]
     );
 
     let hks = act.hotkeys.lock().unwrap();

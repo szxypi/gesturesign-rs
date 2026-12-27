@@ -9,37 +9,63 @@ pub struct HookWindowProbe {
     pub hwnd: isize,
     /// Resolved executable, class, title, and fullscreen status.
     pub context: WindowContext,
-    /// True when the cursor is over the Windows Desktop, Taskbar, Start/Search shell, or open menu.
+    /// True when the cursor is over the Taskbar, Start/Search/Widgets shell, or an open popup menu.
     pub is_shell_surface: bool,
+    /// True when the cursor is over the Windows Desktop wallpaper or desktop icons (`Progman`/`WorkerW`).
+    pub is_desktop_surface: bool,
 }
 
-/// Returns `true` when `(class_name, executable)` belongs to the Windows Desktop wallpaper/icons,
-/// Taskbar, system tray overflow, active Win32 popup context menu, or Start/Search shell host
-/// (normal Explorer file windows like `CabinetWClass` return `false`).
+/// Returns `true` when `(class_name, executable)` belongs to the Windows Desktop (`Progman`/`WorkerW`).
+#[must_use]
+pub fn is_desktop_surface(class_name: &str, executable: &str) -> bool {
+    let is_explorer = executable.is_empty() || executable.eq_ignore_ascii_case("explorer.exe");
+    is_explorer && matches!(class_name, "Progman" | "WorkerW" | "SHELLDLL_DefView")
+}
+
+/// Returns `true` when `(class_name, executable)` belongs to a non-gesture shell overlay:
+/// Taskbar, system tray overflow, classic/Win11 context menus, Start/Search, Widgets, or Lock screen.
+/// Windows Desktop (`Progman`/`WorkerW`) and Explorer folder windows (`CabinetWClass`) return `false`.
 #[must_use]
 pub fn is_protected_shell_surface(class_name: &str, executable: &str) -> bool {
-    if class_name == "#32768" {
+    if matches!(
+        class_name,
+        "#32768"
+            | "Xaml_WindowedPopupClass"
+            | "Microsoft.UI.Content.PopupWindowSiteBridge"
+            | "PopupHost"
+    ) {
         return true;
     }
-    let is_explorer = executable.is_empty() || executable.eq_ignore_ascii_case("explorer.exe");
-    if is_explorer
+    let is_shell_proc = executable.is_empty()
+        || executable.eq_ignore_ascii_case("explorer.exe")
+        || executable.eq_ignore_ascii_case("ShellHost.exe");
+    if is_shell_proc
         && matches!(
             class_name,
-            "Progman"
-                | "WorkerW"
-                | "Shell_TrayWnd"
+            "Shell_TrayWnd"
                 | "Shell_SecondaryTrayWnd"
                 | "NotifyIconOverflowWindow"
                 | "TopLevelWindowForOverflowXamlIsland"
+                | "TaskListThumbnailWnd"
+                | "Shell_Flyout"
+                | "MultitaskingViewFrame"
+                | "ForegroundStaging"
+                | "DesktopWindowXamlSource"
+                | "Windows.UI.Input.InputSite.WindowClass"
+                | "Windows.UI.Core.CoreWindow"
         )
     {
         return true;
     }
     executable.eq_ignore_ascii_case("StartMenuExperienceHost.exe")
         || executable.eq_ignore_ascii_case("ShellExperienceHost.exe")
+        || executable.eq_ignore_ascii_case("ShellHost.exe")
         || executable.eq_ignore_ascii_case("SearchHost.exe")
         || executable.eq_ignore_ascii_case("SearchApp.exe")
         || executable.eq_ignore_ascii_case("LockApp.exe")
+        || executable.eq_ignore_ascii_case("Widgets.exe")
+        || executable.eq_ignore_ascii_case("WidgetBoard.exe")
+        || executable.eq_ignore_ascii_case("WidgetService.exe")
 }
 
 /// Resolves the root window context at screen point `(x, y)` (falls back to foreground window).
@@ -126,7 +152,7 @@ pub fn is_xbox_fullscreen_active() -> bool {
 
 #[cfg(windows)]
 mod win_impl {
-    use super::{HookWindowProbe, is_protected_shell_surface};
+    use super::{HookWindowProbe, is_desktop_surface, is_protected_shell_surface};
     use crate::display::ensure_thread_per_monitor_dpi;
     use gs_core::WindowContext;
     use std::path::Path;
@@ -175,18 +201,40 @@ mod win_impl {
     }
 
     pub fn window_for_hook(x: i32, y: i32, need_title: bool) -> HookWindowProbe {
-        let hwnd = root_hwnd_at_point(x, y);
+        ensure_thread_per_monitor_dpi();
+        let pt = POINT { x, y };
+        let hit_hwnd = unsafe { WindowFromPoint(pt) };
+        let hwnd = if hit_hwnd.0.is_null() {
+            unsafe { GetForegroundWindow() }
+        } else {
+            let root = unsafe { GetAncestor(hit_hwnd, GA_ROOT) };
+            if root.0.is_null() { hit_hwnd } else { root }
+        };
         if hwnd.0.is_null() {
             return HookWindowProbe::default();
         }
         // Always read class_name (local win32k metadata, never blocks on WM_GETTEXT) so
-        // Desktop/Taskbar/popup context menus pass straight through without lag or hijacking.
+        // Taskbar/popup context menus pass straight through and Desktop applies safe thresholds.
         let context = inspect_hwnd(hwnd, need_title, true);
-        let is_shell_surface = is_protected_shell_surface(&context.class_name, &context.executable);
+        let mut is_shell_surface =
+            is_protected_shell_surface(&context.class_name, &context.executable);
+        if !is_shell_surface && !hit_hwnd.0.is_null() && hit_hwnd != hwnd {
+            let mut hit_cls = [0_u16; 96];
+            let len = unsafe { GetClassNameW(hit_hwnd, &mut hit_cls) };
+            if len > 0 {
+                let hit_name = String::from_utf16_lossy(&hit_cls[..len as usize]);
+                if is_protected_shell_surface(&hit_name, &context.executable) {
+                    is_shell_surface = true;
+                }
+            }
+        }
+        let is_desktop =
+            !is_shell_surface && is_desktop_surface(&context.class_name, &context.executable);
         HookWindowProbe {
             hwnd: hwnd.0 as isize,
             context,
             is_shell_surface,
+            is_desktop_surface: is_desktop,
         }
     }
 
@@ -312,14 +360,11 @@ mod win_impl {
         if hwnd == fg {
             return;
         }
-        let mut class_buf = [0_u16; 64];
+        let mut class_buf = [0_u16; 96];
         let clen = unsafe { GetClassNameW(hwnd, &mut class_buf) };
         if clen > 0 {
             let cname = String::from_utf16_lossy(&class_buf[..clen as usize]);
-            if matches!(
-                cname.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-            ) {
+            if is_desktop_surface(&cname, "") || is_protected_shell_surface(&cname, "") {
                 return;
             }
         }
@@ -369,7 +414,10 @@ mod win_impl {
             String::new()
         };
 
-        let is_fullscreen = is_hwnd_fullscreen(hwnd);
+        let is_fullscreen =
+            !is_desktop_surface(&class_name, &executable)
+                && !is_protected_shell_surface(&class_name, &executable)
+                && is_hwnd_fullscreen(hwnd);
 
         WindowContext {
             executable,
@@ -425,11 +473,26 @@ mod tests {
 
     #[test]
     fn protected_shell_surfaces_spare_desktop_but_keep_explorer_windows() {
-        assert!(is_protected_shell_surface("Progman", "explorer.exe"));
-        assert!(is_protected_shell_surface("WorkerW", "explorer.exe"));
+        // Windows Desktop (`Progman`/`WorkerW`) supports gestures while remaining flagged as desktop surface
+        assert!(is_desktop_surface("Progman", "explorer.exe"));
+        assert!(is_desktop_surface("WorkerW", "explorer.exe"));
+        assert!(is_desktop_surface("SHELLDLL_DefView", "explorer.exe"));
+        assert!(!is_desktop_surface("CabinetWClass", "explorer.exe"));
+        assert!(!is_protected_shell_surface("Progman", "explorer.exe"));
+        assert!(!is_protected_shell_surface("WorkerW", "explorer.exe"));
+
+        // Taskbar, classic menus, Win11 modern XAML context menus, Start, Search, Widgets remain protected
         assert!(is_protected_shell_surface("Shell_TrayWnd", "explorer.exe"));
         assert!(is_protected_shell_surface("Shell_SecondaryTrayWnd", "explorer.exe"));
         assert!(is_protected_shell_surface("#32768", "notepad.exe"));
+        assert!(is_protected_shell_surface(
+            "Xaml_WindowedPopupClass",
+            "explorer.exe"
+        ));
+        assert!(is_protected_shell_surface(
+            "Microsoft.UI.Content.PopupWindowSiteBridge",
+            "explorer.exe"
+        ));
         assert!(is_protected_shell_surface(
             "Windows.UI.Core.CoreWindow",
             "StartMenuExperienceHost.exe"
@@ -438,6 +501,8 @@ mod tests {
             "Windows.UI.Core.CoreWindow",
             "SearchHost.exe"
         ));
+        assert!(is_protected_shell_surface("Windows.UI.Core.CoreWindow", "ShellHost.exe"));
+        assert!(is_protected_shell_surface("Chrome_WidgetWin_1", "Widgets.exe"));
 
         // Regular File Explorer folders & browsers remain gesture-enabled
         assert!(!is_protected_shell_surface("CabinetWClass", "explorer.exe"));
