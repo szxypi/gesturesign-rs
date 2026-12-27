@@ -158,17 +158,19 @@ pub fn stop_input_hooks() {
 #[cfg(windows)]
 mod win_impl {
     use super::*;
+    use crate::display::{
+        ensure_thread_per_monitor_dpi, invalidate_display_cache, monitor_metrics_at, monotonic_ms,
+    };
     use crate::mouse_hook::{HookDecision, HookInput, MouseHookMachine};
     use crate::window::window_context_for_hook;
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::{Mutex, OnceLock};
-    use std::time::{SystemTime, UNIX_EPOCH};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOD_ALT, MOD_CONTROL, MOUSEEVENTF_MIDDLEDOWN,
@@ -186,9 +188,9 @@ mod win_impl {
         GetMessageW, GetSystemMetrics, HHOOK, HWND_MESSAGE, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
         PostMessageW, PostQuitMessage, RegisterClassW, SM_SWAPBUTTON, SetCursorPos,
         SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_CLOSE,
-        WM_DESTROY, WM_HOTKEY, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-        WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
-        WM_XBUTTONUP, WNDCLASSW,
+        WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
     };
     use windows::core::PCWSTR;
 
@@ -229,9 +231,7 @@ mod win_impl {
     }
 
     fn now_ms() -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64)
+        monotonic_ms()
     }
 
     fn replay_queue() -> &'static Mutex<VecDeque<(MouseButton, Point2)>> {
@@ -412,7 +412,8 @@ mod win_impl {
     }
 
     unsafe fn run_message_loop() {
-        let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        ensure_thread_per_monitor_dpi();
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
         let hmod = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let class_name: Vec<u16> = "GestureSignRsInputSink\0".encode_utf16().collect();
         let wc = WNDCLASSW {
@@ -530,6 +531,10 @@ mod win_impl {
                 HOOK_MACHINE.with(|cell| cell.borrow_mut().reset());
                 LRESULT(0)
             }
+            WM_DISPLAYCHANGE => {
+                invalidate_display_cache();
+                LRESULT(0)
+            }
             WM_HOTKEY => {
                 emit_event(RawInputEvent::GlobalHotkey { id: wparam.0 as i32 });
                 LRESULT(0)
@@ -599,12 +604,14 @@ mod win_impl {
                 point: pt,
                 now_ms: now,
                 chord_active: is_chord_active(trigger),
+                dpi_scale_pct: monitor_metrics_at(pt.x, pt.y).dpi_scale_pct,
             }),
             WM_RBUTTONUP if trigger == MouseButton::Right => Some(HookInput::TriggerUp { point: pt }),
             WM_MBUTTONDOWN if trigger == MouseButton::Middle => Some(HookInput::TriggerDown {
                 point: pt,
                 now_ms: now,
                 chord_active: is_chord_active(trigger),
+                dpi_scale_pct: monitor_metrics_at(pt.x, pt.y).dpi_scale_pct,
             }),
             WM_MBUTTONUP if trigger == MouseButton::Middle => {
                 Some(HookInput::TriggerUp { point: pt })
@@ -619,6 +626,7 @@ mod win_impl {
                     point: pt,
                     now_ms: now,
                     chord_active: is_chord_active(trigger),
+                    dpi_scale_pct: monitor_metrics_at(pt.x, pt.y).dpi_scale_pct,
                 })
             }
             WM_XBUTTONUP => {

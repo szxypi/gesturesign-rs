@@ -10,6 +10,7 @@
 pub mod actuator;
 #[cfg(windows)]
 mod actuator_win;
+pub mod display;
 pub mod input;
 pub mod ipc;
 pub mod mouse_hook;
@@ -17,6 +18,11 @@ pub mod trail_overlay;
 pub mod window;
 
 pub use actuator::Win32Actuator;
+pub use display::{
+    DisplayMetrics, ensure_process_dpi_aware, ensure_thread_per_monitor_dpi,
+    invalidate_display_cache, monitor_metrics_at, monotonic_ms, refresh_to_hud_interval_ms,
+    scale_logical_px,
+};
 pub use input::{
     RawInputEvent, reset_mouse_hook_state, set_mouse_hook_runtime, start_input_hooks,
     start_input_hooks_notified, stop_input_hooks,

@@ -48,6 +48,8 @@ pub enum HookInput {
         now_ms: i64,
         /// True when any modifier (`Ctrl`/`Alt`/`Shift`/`Win`) or another mouse button is already held.
         chord_active: bool,
+        /// Active monitor DPI scaling percentage (`100` = 96 DPI, `200` = 192 DPI).
+        dpi_scale_pct: u16,
     },
     /// Pointer moved.
     Move {
@@ -154,8 +156,20 @@ enum Phase {
 }
 
 const WHEEL_DETENT: i32 = 120;
-const MOVE_COALESCE_PX_SQ: i64 = 16; // >= 4px delta filters 1kHz–8kHz sensor micro-jitter
+const MOVE_COALESCE_LOGICAL_PX: i32 = 4; // >= 4 DIP filters 1kHz–8kHz sensor micro-jitter
 const UIPI_GRACE_MS: i64 = 40;
+
+#[inline]
+const fn scaled_px(logical_px: i32, dpi_scale_pct: u16) -> i64 {
+    let pct = if dpi_scale_pct < 100 {
+        100
+    } else if dpi_scale_pct > 400 {
+        400
+    } else {
+        dpi_scale_pct
+    };
+    (((logical_px as i64) * (pct as i64)) + 50) / 100
+}
 
 /// Finite-state machine separating normal right-clicks (`< threshold`) from mouse gestures (`>= threshold`).
 #[derive(Debug, Clone, Default)]
@@ -163,6 +177,7 @@ pub struct MouseHookMachine {
     phase: Phase,
     rocker_left_swallow_up: bool,
     wheel_accum: i32,
+    active_dpi_pct: u16,
 }
 
 impl MouseHookMachine {
@@ -173,6 +188,7 @@ impl MouseHookMachine {
             phase: Phase::Idle,
             rocker_left_swallow_up: false,
             wheel_accum: 0,
+            active_dpi_pct: 100,
         }
     }
 
@@ -181,6 +197,7 @@ impl MouseHookMachine {
         self.phase = Phase::Idle;
         self.rocker_left_swallow_up = false;
         self.wheel_accum = 0;
+        self.active_dpi_pct = 100;
     }
 
     /// Returns `true` when trigger button is currently held in a gesture/pending phase.
@@ -225,12 +242,14 @@ impl MouseHookMachine {
                 point,
                 now_ms,
                 chord_active,
+                dpi_scale_pct,
             } => {
                 if target_ignored || chord_active || self.is_active() {
                     return HookDecision::PassThrough;
                 }
                 self.wheel_accum = 0;
                 self.rocker_left_swallow_up = false;
+                self.active_dpi_pct = dpi_scale_pct.clamp(100, 400);
                 self.phase = Phase::PendingDown {
                     start: point,
                     started_ms: now_ms,
@@ -249,7 +268,7 @@ impl MouseHookMachine {
                     }
                     let dx = i64::from(point.x - start.x);
                     let dy = i64::from(point.y - start.y);
-                    let thresh = i64::from(cfg.drag_threshold_px.clamp(3, 40));
+                    let thresh = scaled_px(cfg.drag_threshold_px.clamp(3, 40), self.active_dpi_pct);
                     if dx * dx + dy * dy >= thresh * thresh {
                         self.phase = Phase::Dragging {
                             started_ms,
@@ -273,7 +292,8 @@ impl MouseHookMachine {
                     }
                     let dx = i64::from(point.x - last_emitted.x);
                     let dy = i64::from(point.y - last_emitted.y);
-                    if dx * dx + dy * dy >= MOVE_COALESCE_PX_SQ {
+                    let min_move = scaled_px(MOVE_COALESCE_LOGICAL_PX, self.active_dpi_pct);
+                    if dx * dx + dy * dy >= min_move * min_move {
                         self.phase = Phase::Dragging {
                             started_ms,
                             last_emitted: point,
@@ -390,6 +410,7 @@ mod tests {
                     point: Point2::new(100, 100),
                     now_ms: 1000,
                     chord_active: false,
+                    dpi_scale_pct: 100,
                 },
                 cfg,
                 false
@@ -429,6 +450,7 @@ mod tests {
                     point: Point2::new(200, 200),
                     now_ms: 2000,
                     chord_active: false,
+                    dpi_scale_pct: 100,
                 },
                 cfg,
                 false
@@ -505,6 +527,7 @@ mod tests {
                     point: Point2::new(10, 10),
                     now_ms: 100,
                     chord_active: true,
+                    dpi_scale_pct: 100,
                 },
                 cfg,
                 false
@@ -519,6 +542,7 @@ mod tests {
                     point: Point2::new(50, 50),
                     now_ms: 200,
                     chord_active: false,
+                    dpi_scale_pct: 100,
                 },
                 cfg,
                 false
@@ -582,6 +606,82 @@ mod tests {
                 false
             ),
             HookDecision::PassThrough
+        );
+    }
+
+    #[test]
+    fn mixed_dpi_scales_drag_and_jitter_thresholds() {
+        let mut sm = MouseHookMachine::new();
+        let cfg = MouseHookConfig::default();
+
+        // On 200% 4K display, 8 DIP = 16 physical px: 10px jitter stays click, >= 16px starts drag
+        assert_eq!(
+            sm.handle(
+                HookInput::TriggerDown {
+                    point: Point2::new(500, 500),
+                    now_ms: 1000,
+                    chord_active: false,
+                    dpi_scale_pct: 200,
+                },
+                cfg,
+                false
+            ),
+            HookDecision::SuppressOnly
+        );
+        assert_eq!(
+            sm.handle(
+                HookInput::Move {
+                    point: Point2::new(510, 500),
+                    now_ms: 1010,
+                    trigger_physically_down: true,
+                },
+                cfg,
+                false
+            ),
+            HookDecision::PassThrough
+        );
+        assert_eq!(
+            sm.handle(
+                HookInput::Move {
+                    point: Point2::new(518, 500),
+                    now_ms: 1020,
+                    trigger_physically_down: true,
+                },
+                cfg,
+                false
+            ),
+            HookDecision::StartDrag {
+                start: Point2::new(500, 500),
+                current: Point2::new(518, 500),
+            }
+        );
+        // < 8px physical (4 DIP * 2) jitter is coalesced
+        assert_eq!(
+            sm.handle(
+                HookInput::Move {
+                    point: Point2::new(523, 500),
+                    now_ms: 1024,
+                    trigger_physically_down: true,
+                },
+                cfg,
+                false
+            ),
+            HookDecision::PassThrough
+        );
+        // >= 8px physical step is emitted
+        assert_eq!(
+            sm.handle(
+                HookInput::Move {
+                    point: Point2::new(528, 500),
+                    now_ms: 1028,
+                    trigger_physically_down: true,
+                },
+                cfg,
+                false
+            ),
+            HookDecision::DragMove {
+                current: Point2::new(528, 500),
+            }
         );
     }
 }

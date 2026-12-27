@@ -147,8 +147,10 @@ pub struct CaptureSession {
     pub strokes: Vec<Vec<Point2>>,
     /// Timestamp when capture began (ms).
     pub started_ms: i64,
-    /// Minimum Euclidean pixel delta before appending points.
+    /// Minimum Euclidean pixel delta before appending points (`96 DPI` baseline).
     pub min_point_distance: i32,
+    /// Active monitor DPI scaling percentage (`100` = 96 DPI, `200` = 192 DPI).
+    pub dpi_scale_pct: u16,
     /// Watchdog limit in milliseconds (`5000ms` default).
     pub watchdog_ms: i64,
 }
@@ -162,26 +164,39 @@ impl Default for CaptureSession {
             strokes: Vec::new(),
             started_ms: 0,
             min_point_distance: 20,
+            dpi_scale_pct: 100,
             watchdog_ms: 5000,
         }
     }
 }
 
 impl CaptureSession {
-    /// Starts a mouse capture if `mode != UserDisabled` and no other device owns capture.
+    /// Starts a mouse capture at default `100%` (`96 DPI`) scaling.
     pub fn begin_mouse(&mut self, button: MouseButton, point: Point2, now_ms: i64) -> bool {
+        self.begin_mouse_with_dpi(button, point, now_ms, 100)
+    }
+
+    /// Starts a mouse capture with explicit monitor DPI scaling (`dpi_scale_pct` = `100..=400`).
+    pub fn begin_mouse_with_dpi(
+        &mut self,
+        button: MouseButton,
+        point: Point2,
+        now_ms: i64,
+        dpi_scale_pct: u16,
+    ) -> bool {
         if self.mode == CaptureMode::UserDisabled || self.source_device != DeviceFlags::NONE {
             return false;
         }
         self.source_device = DeviceFlags::MOUSE;
         self.active_mouse_button = button;
         self.started_ms = now_ms;
+        self.dpi_scale_pct = dpi_scale_pct.clamp(100, 400);
         self.strokes.clear();
         self.strokes.push(vec![point]);
         true
     }
 
-    /// Appends a mouse point if Euclidean distance from the previous sample meets `min_point_distance`.
+    /// Appends a mouse point if Euclidean distance from the previous sample meets DPI-scaled `min_point_distance`.
     pub fn push_mouse_point(&mut self, point: Point2, now_ms: i64) -> bool {
         if self.source_device != DeviceFlags::MOUSE {
             return false;
@@ -195,7 +210,10 @@ impl CaptureSession {
         {
             let dx = i64::from(point.x - last.x);
             let dy = i64::from(point.y - last.y);
-            let min_d = i64::from(self.min_point_distance.max(1));
+            let min_d = ((i64::from(self.min_point_distance.max(1))
+                * i64::from(self.dpi_scale_pct.clamp(100, 400)))
+                + 50)
+                / 100;
             if dx * dx + dy * dy >= min_d * min_d {
                 stroke.push(point);
                 return true;

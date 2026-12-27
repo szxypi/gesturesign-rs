@@ -1,6 +1,134 @@
 //! Hardware-friendly Win32 click-through layered HUD for live mouse stroke trail & action hint.
+//!
+//! Optimized for multi-monitor, mixed-DPI (100%–400%), high-resolution (4K/8K/Ultrawide),
+//! and high-refresh (60Hz–360Hz+) configurations:
+//! - Pooled DIB backing store (`256px` bucketed capacity) eliminates per-frame GDI allocations.
+//! - Partial dirty-rect clear & squared-distance AA early reject cuts CPU raster cost.
+//! - Cross-monitor stroke bounding + active-monitor taskbar-safe pill clamping prevents dead-zone clipping.
+//! - Dynamic `HFONT` scaling & `DT_CALCRECT` pill sizing adapt smoothly per monitor DPI.
 
+use crate::display::DisplayMetrics;
 use gs_core::Point2;
+
+const MAX_SURFACE_W: i32 = 4096;
+const MAX_SURFACE_H: i32 = 2560;
+
+/// Portable computed placement of the overlay surface and centered HUD action pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayLayout {
+    /// Virtual-screen left X of overlay window.
+    pub origin_x: i32,
+    /// Virtual-screen top Y of overlay window.
+    pub origin_y: i32,
+    /// Visible surface width (px).
+    pub width: i32,
+    /// Visible surface height (px).
+    pub height: i32,
+    /// Pill rect `(x, y, w, h)` relative to `(origin_x, origin_y)` if a hint is displayed.
+    pub pill_rect: Option<(i32, i32, i32, i32)>,
+}
+
+/// Computes DPI-scaled, cross-monitor-safe overlay surface and active-monitor HUD pill placement.
+#[must_use]
+pub fn compute_overlay_layout(
+    points: &[Point2],
+    mon: &DisplayMetrics,
+    pill_size: Option<(i32, i32)>,
+) -> Option<OverlayLayout> {
+    if points.len() < 2 {
+        return None;
+    }
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+    for p in points {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+
+    let tail = *points.last()?;
+    let pad = (24.0 * mon.dpi_scale).round() as i32;
+    let mut left = min_x - pad;
+    let mut right = max_x + pad;
+    let mut top = min_y - pad;
+    let mut bottom = max_y + pad;
+
+    let mut abs_pill = None;
+    if let Some((pw, ph)) = pill_size {
+        let (wl, wt, wr, wb) = mon.work_rect;
+        let margin = (10.0 * mon.dpi_scale).round() as i32;
+        let max_pw = ((wr - wl) - margin * 2).max(64);
+        let eff_pw = pw.clamp(64, max_pw);
+        let max_ph = ((wb - wt) - margin * 2).max(28);
+        let eff_ph = ph.clamp(28, max_ph);
+
+        let cx = ((min_x + max_x) / 2).clamp(wl + margin + eff_pw / 2, (wr - margin - eff_pw / 2).max(wl + margin + eff_pw / 2));
+        let p_left = (cx - eff_pw / 2).clamp(wl + margin, (wr - margin - eff_pw).max(wl + margin));
+        let p_top = (bottom + 4).clamp(wt + margin, (wb - margin - eff_ph).max(wt + margin));
+        let p_right = p_left + eff_pw;
+        let p_bottom = p_top + eff_ph;
+
+        left = left.min(p_left - 8);
+        top = top.min(p_top - 4);
+        right = right.max(p_right + 8);
+        bottom = bottom.max(p_bottom + 8);
+        abs_pill = Some((p_left, p_top, eff_pw, eff_ph));
+    }
+
+    let (vl, vt, vr, vb) = mon.virtual_rect;
+    let virt_w = (vr - vl).max(64);
+    let virt_h = (vb - vt).max(64);
+    let min_w = (64.0 * mon.dpi_scale).round() as i32;
+    let min_h = (64.0 * mon.dpi_scale).round() as i32;
+
+    let mut width = (right - left).clamp(min_w, MAX_SURFACE_W.min(virt_w));
+    let mut height = (bottom - top).clamp(min_h, MAX_SURFACE_H.min(virt_h));
+    width = width.min(virt_w);
+    height = height.min(virt_h);
+
+    let mut origin_x = if right - left > width {
+        tail.x - width / 2
+    } else {
+        left
+    };
+    let mut origin_y = if bottom - top > height {
+        tail.y - height / 2
+    } else {
+        top
+    };
+
+    if let Some((pl, pt, pw, ph)) = abs_pill {
+        if pl < origin_x {
+            origin_x = pl - 8;
+        } else if pl + pw + 8 > origin_x + width {
+            origin_x = pl + pw + 8 - width;
+        }
+        if pt < origin_y {
+            origin_y = pt - 4;
+        } else if pt + ph + 8 > origin_y + height {
+            origin_y = pt + ph + 8 - height;
+        }
+    }
+
+    let max_ox = (vr - width).max(vl);
+    let max_oy = (vb - height).max(vt);
+    origin_x = origin_x.clamp(vl, max_ox);
+    origin_y = origin_y.clamp(vt, max_oy);
+
+    let pill_rect = abs_pill.map(|(pl, pt, pw, ph)| {
+        let rx = (pl - origin_x).clamp(4, (width - pw - 4).max(4));
+        let ry = (pt - origin_y).clamp(4, (height - ph - 4).max(4));
+        (rx, ry, pw, ph)
+    });
+
+    Some(OverlayLayout {
+        origin_x,
+        origin_y,
+        width,
+        height,
+        pill_rect,
+    })
+}
 
 /// Updates the screen mouse trail & action hint pill around `points`.
 pub fn update_trail_overlay(points: &[Point2], stroke_argb: u32, width_px: f32, hint: Option<&str>) {
@@ -18,22 +146,25 @@ pub fn hide_trail_overlay() {
 
 #[cfg(windows)]
 mod win_impl {
-    use super::Point2;
+    use super::{MAX_SURFACE_H, MAX_SURFACE_W, Point2, compute_overlay_layout};
+    use crate::display::{
+        ensure_thread_per_monitor_dpi, invalidate_display_cache, monitor_metrics_at,
+    };
     use std::cell::RefCell;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
         CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DIB_RGB_COLORS,
-        DeleteDC, DeleteObject, DrawTextW, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-        FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, GetMonitorInfoW,
-        HBITMAP, HDC, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-        SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
+        DrawTextW, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
+        HBITMAP, HDC, HFONT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SW_HIDE,
-        SW_SHOWNOACTIVATE, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        SW_SHOWNOACTIVATE, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_DISPLAYCHANGE,
+        WM_DPICHANGED, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::core::PCWSTR;
 
@@ -42,9 +173,12 @@ mod win_impl {
         mem_dc: HDC,
         bmp: HBITMAP,
         bits: *mut u32,
-        w: i32,
-        h: i32,
+        cap_w: i32,
+        cap_h: i32,
+        prev_w: i32,
+        prev_h: i32,
         font: HFONT,
+        font_px: i32,
     }
 
     impl Drop for OverlaySurface {
@@ -70,6 +204,9 @@ mod win_impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED) {
+            invalidate_display_cache();
+        }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
@@ -92,78 +229,79 @@ mod win_impl {
             hide();
             return;
         }
-        let mut min_x = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut min_y = i32::MAX;
-        let mut max_y = i32::MIN;
-        for p in points {
-            min_x = min_x.min(p.x);
-            max_x = max_x.max(p.x);
-            min_y = min_y.min(p.y);
-            max_y = max_y.max(p.y);
-        }
-
-        let tail = points
-            .last()
-            .copied()
-            .unwrap_or(gs_core::Point2 { x: 0, y: 0 });
-        let mon = unsafe { MonitorFromPoint(POINT { x: tail.x, y: tail.y }, MONITOR_DEFAULTTONEAREST) };
-        let mut mi = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
+        ensure_thread_per_monitor_dpi();
+        let Some(&tail) = points.last() else {
+            return;
         };
-        let has_mon = unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool();
-
-        let pad = 28_i32;
-        let hud_h = if hint.is_some() { 52_i32 } else { 0_i32 };
-        let min_w = if hint.is_some() { 260_i32 } else { 64_i32 };
-        let raw_w = (max_x - min_x + pad * 2).clamp(min_w, 2000);
-        let raw_h = (max_y - min_y + pad * 2 + hud_h).clamp(72, 1300);
-        let mut origin_x = min_x - pad;
-        let mut origin_y = min_y - pad;
-        if has_mon {
-            let max_ox = (mi.rcWork.right - raw_w).max(mi.rcWork.left);
-            let max_oy = (mi.rcWork.bottom - raw_h).max(mi.rcWork.top);
-            origin_x = origin_x.clamp(mi.rcWork.left, max_ox);
-            origin_y = origin_y.clamp(mi.rcWork.top, max_oy);
-        }
+        let mon = monitor_metrics_at(tail.x, tail.y);
+        let target_font_px = -((16.0 * mon.dpi_scale).round() as i32).clamp(16, 48);
 
         SURFACE.with(|cell| {
             let mut slot = cell.borrow_mut();
-            let surface = slot.get_or_insert_with(create_overlay);
+            let surface = slot.get_or_insert_with(|| create_overlay(target_font_px));
             if surface.hwnd.0.is_null() {
                 return;
             }
-            if !ensure_bitmap(surface, raw_w, raw_h) {
+            ensure_font(surface, target_font_px);
+
+            let label_str = hint.filter(|s| !s.is_empty());
+            let wide_label: Option<Vec<u16>> = label_str.map(|s| s.encode_utf16().collect());
+            let pill_size = wide_label.as_ref().map(|wide| {
+                measure_pill_size(surface, wide, mon.dpi_scale)
+            });
+
+            let Some(layout) = compute_overlay_layout(points, &mon, pill_size) else {
+                return;
+            };
+            if !ensure_bitmap_capacity(surface, layout.width, layout.height) {
                 return;
             }
 
-            let pixel_len = (surface.w * surface.h) as usize;
+            let stride = surface.cap_w;
+            let pixel_len = (stride * surface.cap_h) as usize;
             let buf = unsafe { std::slice::from_raw_parts_mut(surface.bits, pixel_len) };
-            buf.fill(0);
 
-            let radius = (width_px * 0.5).clamp(2.0, 12.0);
+            let clear_w = surface.prev_w.max(layout.width).min(surface.cap_w).max(0) as usize;
+            let clear_h = surface.prev_h.max(layout.height).min(surface.cap_h).max(0) as usize;
+            let stride_u = stride as usize;
+            for py in 0..clear_h {
+                let row_start = py * stride_u;
+                buf[row_start..row_start + clear_w].fill(0);
+            }
+            surface.prev_w = layout.width;
+            surface.prev_h = layout.height;
+
+            let radius = (width_px * mon.dpi_scale * 0.5).clamp(2.0, 24.0);
             let a = ((stroke_argb >> 24) & 0xff) as f32 / 255.0;
             let r = ((stroke_argb >> 16) & 0xff) as f32;
             let g = ((stroke_argb >> 8) & 0xff) as f32;
             let b = (stroke_argb & 0xff) as f32;
 
             for pair in points.windows(2) {
-                let x0 = (pair[0].x - origin_x) as f32;
-                let y0 = (pair[0].y - origin_y) as f32;
-                let x1 = (pair[1].x - origin_x) as f32;
-                let y1 = (pair[1].y - origin_y) as f32;
-                draw_aa_segment(buf, surface.w, surface.h, x0, y0, x1, y1, radius, a, r, g, b);
+                let x0 = (pair[0].x - layout.origin_x) as f32;
+                let y0 = (pair[0].y - layout.origin_y) as f32;
+                let x1 = (pair[1].x - layout.origin_x) as f32;
+                let y1 = (pair[1].y - layout.origin_y) as f32;
+                draw_aa_segment(
+                    buf,
+                    stride,
+                    layout.width,
+                    layout.height,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    radius,
+                    a,
+                    r,
+                    g,
+                    b,
+                );
             }
 
-            if let Some(label) = hint
-                && !label.is_empty()
+            if let (Some((px0, py0, pill_w, pill_h)), Some(mut wide)) = (layout.pill_rect, wide_label)
             {
-                let pill_w = 244.min(surface.w - 16);
-                let pill_h = 38;
-                let px0 = (surface.w - pill_w) / 2;
-                let py0 = surface.h - pill_h - 8;
-                draw_pill_bg(buf, surface.w, surface.h, px0, py0, pill_w, pill_h);
+                draw_pill_bg(buf, stride, layout.width, layout.height, px0, py0, pill_w, pill_h);
 
                 unsafe {
                     let old_font = SelectObject(surface.mem_dc, surface.font.into());
@@ -175,7 +313,6 @@ mod win_impl {
                         right: px0 + pill_w - 8,
                         bottom: py0 + pill_h,
                     };
-                    let mut wide: Vec<u16> = label.encode_utf16().collect();
                     let _ = DrawTextW(
                         surface.mem_dc,
                         &mut wide,
@@ -185,16 +322,16 @@ mod win_impl {
                     let _ = SelectObject(surface.mem_dc, old_font);
                 }
                 // Fix GDI DrawTextW zeroed alpha byte inside the pill rect.
-                fix_pill_alpha(buf, surface.w, surface.h, px0, py0, pill_w, pill_h);
+                fix_pill_alpha(buf, stride, layout.width, layout.height, px0, py0, pill_w, pill_h);
             }
 
             let dst_pt = POINT {
-                x: origin_x,
-                y: origin_y,
+                x: layout.origin_x,
+                y: layout.origin_y,
             };
             let dst_sz = SIZE {
-                cx: surface.w,
-                cy: surface.h,
+                cx: layout.width,
+                cy: layout.height,
             };
             let src_pt = POINT { x: 0, y: 0 };
             let blend = BLENDFUNCTION {
@@ -220,7 +357,61 @@ mod win_impl {
         });
     }
 
-    fn create_overlay() -> OverlaySurface {
+    fn create_ui_font(font_px: i32) -> HFONT {
+        let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+        unsafe {
+            CreateFontW(
+                font_px,
+                0,
+                0,
+                0,
+                600,
+                0,
+                0,
+                0,
+                FONT_CHARSET(1),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(5),
+                0,
+                PCWSTR(face.as_ptr()),
+            )
+        }
+    }
+
+    fn ensure_font(s: &mut OverlaySurface, target_px: i32) {
+        if s.font_px == target_px && !s.font.0.is_null() {
+            return;
+        }
+        if !s.font.0.is_null() {
+            let _ = unsafe { DeleteObject(s.font.into()) };
+        }
+        s.font = create_ui_font(target_px);
+        s.font_px = target_px;
+    }
+
+    fn measure_pill_size(s: &OverlaySurface, wide: &[u16], dpi: f32) -> (i32, i32) {
+        let mut copy = wide.to_vec();
+        let mut rc = RECT::default();
+        unsafe {
+            let old = SelectObject(s.mem_dc, s.font.into());
+            let _ = DrawTextW(
+                s.mem_dc,
+                &mut copy,
+                &mut rc,
+                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let _ = SelectObject(s.mem_dc, old);
+        }
+        let h_pad = (44.0 * dpi).round() as i32;
+        let min_w = (156.0 * dpi).round() as i32;
+        let max_w = (680.0 * dpi).round() as i32;
+        let pw = (rc.right - rc.left + h_pad).clamp(min_w, max_w);
+        let ph = (36.0 * dpi).round() as i32;
+        (pw, ph)
+    }
+
+    fn create_overlay(font_px: i32) -> OverlaySurface {
         let hmod = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let cls: Vec<u16> = "GestureSignRsTrailHud\0".encode_utf16().collect();
         let wc = WNDCLASSW {
@@ -253,50 +444,45 @@ mod win_impl {
             .unwrap_or_default()
         };
         let mem_dc = unsafe { CreateCompatibleDC(None) };
-        let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
-        let font = unsafe {
-            CreateFontW(
-                -18,
-                0,
-                0,
-                0,
-                600,
-                0,
-                0,
-                0,
-                FONT_CHARSET(1),
-                FONT_OUTPUT_PRECISION(0),
-                FONT_CLIP_PRECISION(0),
-                FONT_QUALITY(5),
-                0,
-                PCWSTR(face.as_ptr()),
-            )
-        };
+        let font = create_ui_font(font_px);
         OverlaySurface {
             hwnd,
             mem_dc,
             bmp: HBITMAP::default(),
             bits: std::ptr::null_mut(),
-            w: 0,
-            h: 0,
+            cap_w: 0,
+            cap_h: 0,
+            prev_w: 0,
+            prev_h: 0,
             font,
+            font_px,
         }
     }
 
-    fn ensure_bitmap(s: &mut OverlaySurface, w: i32, h: i32) -> bool {
-        if !s.bmp.0.is_null() && s.w == w && s.h == h {
+    fn bucket_dim(v: i32, limit: i32) -> i32 {
+        (((v.max(256) + 255) / 256) * 256).min(limit)
+    }
+
+    fn ensure_bitmap_capacity(s: &mut OverlaySurface, w: i32, h: i32) -> bool {
+        let fits = !s.bmp.0.is_null() && w <= s.cap_w && h <= s.cap_h;
+        let way_oversized = s.cap_w > w * 2 + 512 || s.cap_h > h * 2 + 512;
+        if fits && !way_oversized {
             return true;
         }
         if !s.bmp.0.is_null() {
             let _ = unsafe { DeleteObject(s.bmp.into()) };
             s.bmp = HBITMAP::default();
             s.bits = std::ptr::null_mut();
+            s.prev_w = 0;
+            s.prev_h = 0;
         }
+        let cap_w = bucket_dim(w, MAX_SURFACE_W);
+        let cap_h = bucket_dim(h, MAX_SURFACE_H);
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
+                biWidth: cap_w,
+                biHeight: -cap_h,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -305,7 +491,9 @@ mod win_impl {
             ..Default::default()
         };
         let mut raw_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-        let Ok(bmp) = (unsafe { CreateDIBSection(Some(s.mem_dc), &bmi, DIB_RGB_COLORS, &mut raw_ptr, None, 0) }) else {
+        let Ok(bmp) = (unsafe {
+            CreateDIBSection(Some(s.mem_dc), &bmi, DIB_RGB_COLORS, &mut raw_ptr, None, 0)
+        }) else {
             return false;
         };
         if raw_ptr.is_null() {
@@ -315,14 +503,15 @@ mod win_impl {
         let _ = unsafe { SelectObject(s.mem_dc, bmp.into()) };
         s.bmp = bmp;
         s.bits = raw_ptr.cast::<u32>();
-        s.w = w;
-        s.h = h;
+        s.cap_w = cap_w;
+        s.cap_h = cap_h;
         true
     }
 
     #[allow(clippy::too_many_arguments)]
     fn draw_aa_segment(
         buf: &mut [u32],
+        stride: i32,
         w: i32,
         h: i32,
         x0: f32,
@@ -342,11 +531,14 @@ mod win_impl {
         let vx = x1 - x0;
         let vy = y1 - y0;
         let len_sq = vx * vx + vy * vy;
+        let outer = radius + 0.85;
+        let outer_sq = outer * outer;
 
         for py in by0..=by1 {
+            let row_off = (py * stride) as usize;
+            let wy = (py as f32) + 0.5 - y0;
             for px in bx0..=bx1 {
                 let wx = (px as f32) + 0.5 - x0;
-                let wy = (py as f32) + 0.5 - y0;
                 let t = if len_sq > 1e-4 {
                     ((wx * vx + wy * vy) / len_sq).clamp(0.0, 1.0)
                 } else {
@@ -354,12 +546,16 @@ mod win_impl {
                 };
                 let dx = wx - t * vx;
                 let dy = wy - t * vy;
-                let dist = (dx * dx + dy * dy).sqrt();
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq >= outer_sq {
+                    continue;
+                }
+                let dist = dist_sq.sqrt();
                 let cov = (radius + 0.8 - dist).clamp(0.0, 1.0) * alpha;
                 if cov <= 0.01 {
                     continue;
                 }
-                let idx = (py * w + px) as usize;
+                let idx = row_off + (px as usize);
                 let dst = buf[idx];
                 let da = ((dst >> 24) & 0xff) as f32 / 255.0;
                 if cov > da {
@@ -373,35 +569,94 @@ mod win_impl {
         }
     }
 
-    fn draw_pill_bg(buf: &mut [u32], w: i32, h: i32, x0: i32, y0: i32, pw: i32, ph: i32) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pill_bg(
+        buf: &mut [u32],
+        stride: i32,
+        w: i32,
+        h: i32,
+        x0: i32,
+        y0: i32,
+        pw: i32,
+        ph: i32,
+    ) {
         let radius = (ph as f32) * 0.5;
+        let radius_sq = radius * radius;
         let x1 = (x0 + pw).min(w);
         let y1 = (y0 + ph).min(h);
         for py in y0.max(0)..y1 {
+            let row_off = (py * stride) as usize;
+            let ly = (py - y0) as f32 + 0.5;
+            let dy = ly - radius;
+            let dy_sq = dy * dy;
             for px in x0.max(0)..x1 {
                 let lx = (px - x0) as f32 + 0.5;
-                let ly = (py - y0) as f32 + 0.5;
                 let cx = lx.clamp(radius, (pw as f32) - radius);
-                let cy = radius;
-                let d = ((lx - cx).powi(2) + (ly - cy).powi(2)).sqrt();
-                if d <= radius {
-                    buf[(py * w + px) as usize] = 0xDE_0F172A; // ~87% dark slate pill
+                let dx = lx - cx;
+                if dx * dx + dy_sq <= radius_sq {
+                    buf[row_off + (px as usize)] = 0xDE_0F172A;
                 }
             }
         }
     }
 
-    fn fix_pill_alpha(buf: &mut [u32], w: i32, h: i32, x0: i32, y0: i32, pw: i32, ph: i32) {
+    #[allow(clippy::too_many_arguments)]
+    fn fix_pill_alpha(
+        buf: &mut [u32],
+        stride: i32,
+        w: i32,
+        h: i32,
+        x0: i32,
+        y0: i32,
+        pw: i32,
+        ph: i32,
+    ) {
         let x1 = (x0 + pw).min(w);
         let y1 = (y0 + ph).min(h);
         for py in y0.max(0)..y1 {
+            let row_off = (py * stride) as usize;
             for px in x0.max(0)..x1 {
-                let idx = (py * w + px) as usize;
+                let idx = row_off + (px as usize);
                 let px_val = buf[idx];
                 if (px_val >> 24) == 0 && (px_val & 0x00FF_FFFF) != 0 {
                     buf[idx] = px_val | 0xFF00_0000;
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_monitor_and_asymmetric_4k_overlay_layout() {
+        // Left: 1920x1080@100%, Right: 3840x2160@200% (negative Y aligned bottom-flush)
+        let right_4k = DisplayMetrics {
+            dpi_scale: 2.0,
+            dpi_scale_pct: 200,
+            refresh_hz: 144,
+            hud_interval_ms: 6,
+            monitor_rect: (1920, -1080, 5760, 1080),
+            work_rect: (1920, -1080, 5760, 1000),
+            virtual_rect: (0, -1080, 5760, 1080),
+        };
+
+        // Cross-monitor stroke from left 1080p into right 4K screen
+        let pts = vec![Point2::new(1500, 300), Point2::new(2600, 960)];
+        let layout = compute_overlay_layout(&pts, &right_4k, Some((360, 72))).expect("layout");
+        assert!(layout.width > 1100);
+        assert!(layout.origin_x < 1500);
+        assert!(layout.origin_x + layout.width >= 2600);
+
+        // Pill stays inside right 4K monitor's work area (never clips taskbar or enters dead zone)
+        let (px, py, pw, ph) = layout.pill_rect.expect("pill");
+        let abs_px = layout.origin_x + px;
+        let abs_py = layout.origin_y + py;
+        assert!(abs_px >= right_4k.work_rect.0);
+        assert!(abs_px + pw <= right_4k.work_rect.2);
+        assert!(abs_py >= right_4k.work_rect.1);
+        assert!(abs_py + ph <= right_4k.work_rect.3);
     }
 }

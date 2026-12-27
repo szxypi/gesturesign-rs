@@ -71,6 +71,7 @@ pub fn is_xbox_fullscreen_active() -> bool {
 
 #[cfg(windows)]
 mod win_impl {
+    use crate::display::ensure_thread_per_monitor_dpi;
     use gs_core::WindowContext;
     use std::path::Path;
     use windows::Win32::Foundation::{HWND, MAX_PATH, POINT, RECT};
@@ -88,11 +89,13 @@ mod win_impl {
     use windows::core::PWSTR;
 
     pub fn foreground_window() -> WindowContext {
+        ensure_thread_per_monitor_dpi();
         let hwnd = unsafe { GetForegroundWindow() };
         inspect_hwnd(hwnd, true, true)
     }
 
     pub fn root_hwnd_at_point(x: i32, y: i32) -> HWND {
+        ensure_thread_per_monitor_dpi();
         let pt = POINT { x, y };
         let hwnd = unsafe { WindowFromPoint(pt) };
         if hwnd.0.is_null() {
