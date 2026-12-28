@@ -3,7 +3,7 @@
 //! Optimized for multi-monitor, mixed-DPI (100%–400%), high-resolution (4K/8K/Ultrawide),
 //! and high-refresh (60Hz–360Hz+) configurations:
 //! - Pooled DIB backing store (`256px` bucketed capacity) eliminates per-frame GDI allocations.
-//! - Partial dirty-rect clear & squared-distance AA early reject cuts CPU raster cost.
+//! - Retained segments and partial uploads keep redraws local to the tip and hint.
 //! - Cross-monitor stroke bounding + active-monitor taskbar-safe pill clamping prevents dead-zone clipping.
 //! - Dynamic `HFONT` scaling & `DT_CALCRECT` pill sizing adapt smoothly per monitor DPI.
 
@@ -144,9 +144,13 @@ pub fn hide_trail_overlay() {
     win_impl::hide();
 }
 
+#[cfg(any(windows, test))]
+mod raster;
+
 #[cfg(windows)]
 mod win_impl {
-    use super::{MAX_SURFACE_H, MAX_SURFACE_W, Point2, compute_overlay_layout};
+    use super::raster::{Pen, TrailRaster, Update};
+    use super::{MAX_SURFACE_H, MAX_SURFACE_W, OverlayLayout, Point2, compute_overlay_layout};
     use crate::display::{
         ensure_thread_per_monitor_dpi, invalidate_display_cache, monitor_metrics_at,
     };
@@ -157,17 +161,28 @@ mod win_impl {
         CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DIB_RGB_COLORS,
         DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
         DrawTextW, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
-        HBITMAP, HDC, HFONT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        GdiFlush, HBITMAP, HDC, HFONT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, RegisterClassW, SW_HIDE,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
-        ULW_ALPHA, UpdateLayeredWindow, WM_DISPLAYCHANGE, WM_DPICHANGED, WNDCLASSW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-        WS_POPUP,
+        ULW_ALPHA, ULW_EX_NORESIZE, UPDATE_LAYERED_WINDOW_FLAGS, UPDATELAYEREDWINDOWINFO,
+        UpdateLayeredWindow, UpdateLayeredWindowIndirect, WM_DISPLAYCHANGE, WM_DPICHANGED,
+        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::core::PCWSTR;
+
+    #[derive(Default)]
+    struct Hint {
+        label: String,
+        dpi: u16,
+        wide: Vec<u16>,
+        size: Option<(i32, i32)>,
+        cached_size: Option<(i32, i32)>,
+        pixels: Vec<u32>,
+    }
 
     struct OverlaySurface {
         hwnd: HWND,
@@ -176,8 +191,9 @@ mod win_impl {
         bits: *mut u32,
         cap_w: i32,
         cap_h: i32,
-        prev_w: i32,
-        prev_h: i32,
+        raster: TrailRaster,
+        visible: bool,
+        hint: Hint,
         font: HFONT,
         font_px: i32,
     }
@@ -218,9 +234,11 @@ mod win_impl {
 
     pub fn hide() {
         SURFACE.with(|cell| {
-            if let Some(s) = cell.borrow().as_ref()
-                && !s.hwnd.0.is_null()
+            if let Some(s) = cell.borrow_mut().as_mut()
+                && s.visible
             {
+                s.visible = false;
+                s.raster.reset();
                 let _ = unsafe { ShowWindow(s.hwnd, SW_HIDE) };
             }
         });
@@ -246,125 +264,195 @@ mod win_impl {
             }
             ensure_font(surface, target_font_px);
 
-            let label_str = hint.filter(|s| !s.is_empty());
-            let wide_label: Option<Vec<u16>> = label_str.map(|s| s.encode_utf16().collect());
-            let pill_size = wide_label.as_ref().map(|wide| {
-                measure_pill_size(surface, wide, mon.dpi_scale)
-            });
+            let label = hint.unwrap_or_default();
+            let label_changed =
+                surface.hint.label != label || surface.hint.dpi != mon.dpi_scale_pct;
+            if label_changed {
+                let hint = &mut surface.hint;
+                hint.label.clear();
+                hint.label.push_str(label);
+                hint.dpi = mon.dpi_scale_pct;
+                hint.wide.clear();
+                hint.wide.extend(label.encode_utf16());
+                hint.cached_size = None;
+                surface.hint.size =
+                    (!label.is_empty()).then(|| measure_pill_size(surface, mon.dpi_scale));
+            }
 
-            let Some(layout) = compute_overlay_layout(points, &mon, pill_size) else {
+            let Some(mut layout) = compute_overlay_layout(points, &mon, surface.hint.size) else {
                 return;
             };
+            // Hint-only mode needs a bitmap the size of the hint, even on a long drag.
+            if stroke_argb >> 24 == 0
+                && let Some((x, y, w, h)) = layout.pill_rect
+            {
+                layout.origin_x += x;
+                layout.origin_y += y;
+                layout.width = w;
+                layout.height = h;
+                layout.pill_rect = Some((0, 0, w, h));
+            }
             if !ensure_bitmap_capacity(surface, layout.width, layout.height) {
+                surface.raster.reset();
                 return;
             }
 
             let stride = surface.cap_w;
+            let layout = surface
+                .raster
+                .viewport(layout, &mon, tail, stride, surface.cap_h);
             let pixel_len = (stride * surface.cap_h) as usize;
             let buf = unsafe { std::slice::from_raw_parts_mut(surface.bits, pixel_len) };
-
-            let clear_w = surface.prev_w.max(layout.width).min(surface.cap_w).max(0) as usize;
-            let clear_h = surface.prev_h.max(layout.height).min(surface.cap_h).max(0) as usize;
-            let stride_u = stride as usize;
-            for py in 0..clear_h {
-                let row_start = py * stride_u;
-                buf[row_start..row_start + clear_w].fill(0);
+            let pen = Pen {
+                argb: stroke_argb,
+                radius: (width_px * mon.dpi_scale * 0.5).clamp(2.0, 24.0),
+            };
+            let update = surface
+                .raster
+                .paint(buf, stride, layout, points, pen, label_changed);
+            if update.dirty.empty() {
+                return;
             }
-            surface.prev_w = layout.width;
-            surface.prev_h = layout.height;
-
-            let radius = (width_px * mon.dpi_scale * 0.5).clamp(2.0, 24.0);
-            let a = ((stroke_argb >> 24) & 0xff) as f32 / 255.0;
-            let r = ((stroke_argb >> 16) & 0xff) as f32;
-            let g = ((stroke_argb >> 8) & 0xff) as f32;
-            let b = (stroke_argb & 0xff) as f32;
-
-            for pair in points.windows(2).take_while(|_| a > 0.0) {
-                let x0 = (pair[0].x - layout.origin_x) as f32;
-                let y0 = (pair[0].y - layout.origin_y) as f32;
-                let x1 = (pair[1].x - layout.origin_x) as f32;
-                let y1 = (pair[1].y - layout.origin_y) as f32;
-                draw_aa_segment(
-                    buf,
-                    stride,
-                    layout.width,
-                    layout.height,
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    radius,
-                    a,
-                    r,
-                    g,
-                    b,
-                );
-            }
-
-            if let (Some((px0, py0, pill_w, pill_h)), Some(mut wide)) = (layout.pill_rect, wide_label)
+            if update.paint_pill
+                && let Some(pill) = layout.pill_rect
             {
-                draw_pill_bg(buf, stride, layout.width, layout.height, px0, py0, pill_w, pill_h);
-
-                unsafe {
-                    let old_font = SelectObject(surface.mem_dc, surface.font.into());
-                    let _ = SetBkMode(surface.mem_dc, TRANSPARENT);
-                    let _ = SetTextColor(surface.mem_dc, COLORREF(0x00F8_FAFC));
-                    let mut rc = RECT {
-                        left: px0 + 8,
-                        top: py0,
-                        right: px0 + pill_w - 8,
-                        bottom: py0 + pill_h,
-                    };
-                    let _ = DrawTextW(
-                        surface.mem_dc,
-                        &mut wide,
-                        &mut rc,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
-                    let _ = SelectObject(surface.mem_dc, old_font);
-                }
-                // Fix GDI DrawTextW zeroed alpha byte inside the pill rect.
-                fix_pill_alpha(buf, stride, layout.width, layout.height, px0, py0, pill_w, pill_h);
+                paint_hint(surface, layout, pill);
             }
-
-            let dst_pt = POINT {
-                x: layout.origin_x,
-                y: layout.origin_y,
-            };
-            let dst_sz = SIZE {
-                cx: layout.width,
-                cy: layout.height,
-            };
-            let src_pt = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            unsafe {
-                let _ = SetWindowPos(
-                    surface.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-                let _ = UpdateLayeredWindow(
-                    surface.hwnd,
-                    None,
-                    Some(&dst_pt),
-                    Some(&dst_sz),
-                    Some(surface.mem_dc),
-                    Some(&src_pt),
-                    COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
-                );
+            if !present(surface, layout, update) {
+                surface.raster.reset();
+                return;
+            }
+            if !surface.visible {
+                surface.visible = unsafe {
+                    SetWindowPos(
+                        surface.hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    )
+                }
+                .is_ok();
+                if !surface.visible {
+                    surface.raster.reset();
+                }
             }
         });
+    }
+
+    fn paint_hint(
+        surface: &mut OverlaySurface,
+        layout: OverlayLayout,
+        (x, y, w, h): (i32, i32, i32, i32),
+    ) {
+        let stride = surface.cap_w;
+        let len = (stride * surface.cap_h) as usize;
+        let buf = unsafe { std::slice::from_raw_parts_mut(surface.bits, len) };
+        let rows = || {
+            (y..y + h).map(|py| {
+                let start = (py * stride + x) as usize;
+                start..start + w as usize
+            })
+        };
+        // Only cache isolated labels. A clamped hint can overlap the trail, and
+        // its rounded corners must then preserve the pixels underneath.
+        let clear = x >= 0
+            && y >= 0
+            && x + w <= layout.width
+            && y + h <= layout.height
+            && rows().all(|row| buf[row].iter().all(|&px| px == 0));
+        if clear && surface.hint.cached_size == Some((w, h)) {
+            for (row, src) in rows().zip(surface.hint.pixels.chunks_exact(w as usize)) {
+                buf[row].copy_from_slice(src);
+            }
+            return;
+        }
+        draw_pill_bg(buf, stride, layout.width, layout.height, x, y, w, h);
+        unsafe {
+            let old_font = SelectObject(surface.mem_dc, surface.font.into());
+            let _ = SetBkMode(surface.mem_dc, TRANSPARENT);
+            let _ = SetTextColor(surface.mem_dc, COLORREF(0x00F8_FAFC));
+            let mut rc = RECT {
+                left: x + 8,
+                top: y,
+                right: x + w - 8,
+                bottom: y + h,
+            };
+            let _ = DrawTextW(
+                surface.mem_dc,
+                &mut surface.hint.wide,
+                &mut rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let _ = SelectObject(surface.mem_dc, old_font);
+            let _ = GdiFlush();
+        }
+        // GDI can zero the alpha byte on text pixels.
+        let buf = unsafe { std::slice::from_raw_parts_mut(surface.bits, len) };
+        fix_pill_alpha(buf, stride, layout.width, layout.height, x, y, w, h);
+        if clear {
+            surface.hint.pixels.clear();
+            for row in rows() {
+                surface.hint.pixels.extend_from_slice(&buf[row]);
+            }
+            surface.hint.cached_size = Some((w, h));
+        }
+    }
+
+    fn present(s: &OverlaySurface, layout: OverlayLayout, update: Update) -> bool {
+        let dst = POINT {
+            x: layout.origin_x,
+            y: layout.origin_y,
+        };
+        let size = SIZE {
+            cx: layout.width,
+            cy: layout.height,
+        };
+        let src = POINT::default();
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        if !update.full {
+            let dirty = RECT {
+                left: update.dirty.left,
+                top: update.dirty.top,
+                right: update.dirty.right,
+                bottom: update.dirty.bottom,
+            };
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                psize: &size,
+                hdcSrc: s.mem_dc,
+                pptSrc: &src,
+                pblend: &blend,
+                dwFlags: UPDATE_LAYERED_WINDOW_FLAGS(ULW_ALPHA.0 | ULW_EX_NORESIZE.0),
+                prcDirty: &dirty,
+                ..Default::default()
+            };
+            if unsafe { UpdateLayeredWindowIndirect(s.hwnd, &info) }.as_bool() {
+                return true;
+            }
+        }
+        // A resize or a failed partial upload requires the entire backing bitmap.
+        unsafe {
+            UpdateLayeredWindow(
+                s.hwnd,
+                None,
+                Some(&dst),
+                Some(&size),
+                Some(s.mem_dc),
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        }
+        .is_ok()
     }
 
     fn create_ui_font(font_px: i32) -> HFONT {
@@ -396,18 +484,18 @@ mod win_impl {
         if !s.font.0.is_null() {
             let _ = unsafe { DeleteObject(s.font.into()) };
         }
+        s.hint.dpi = 0;
         s.font = create_ui_font(target_px);
         s.font_px = target_px;
     }
 
-    fn measure_pill_size(s: &OverlaySurface, wide: &[u16], dpi: f32) -> (i32, i32) {
-        let mut copy = wide.to_vec();
+    fn measure_pill_size(s: &mut OverlaySurface, dpi: f32) -> (i32, i32) {
         let mut rc = RECT::default();
         unsafe {
             let old = SelectObject(s.mem_dc, s.font.into());
             let _ = DrawTextW(
                 s.mem_dc,
-                &mut copy,
+                &mut s.hint.wide,
                 &mut rc,
                 DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
             );
@@ -462,8 +550,9 @@ mod win_impl {
             bits: std::ptr::null_mut(),
             cap_w: 0,
             cap_h: 0,
-            prev_w: 0,
-            prev_h: 0,
+            raster: TrailRaster::default(),
+            visible: false,
+            hint: Hint::default(),
             font,
             font_px,
         }
@@ -511,74 +600,12 @@ mod win_impl {
         if !s.bmp.0.is_null() {
             let _ = unsafe { DeleteObject(s.bmp.into()) };
         }
-        s.prev_w = 0;
-        s.prev_h = 0;
+        s.raster.reset();
         s.bmp = bmp;
         s.bits = raw_ptr.cast::<u32>();
         s.cap_w = cap_w;
         s.cap_h = cap_h;
         true
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_aa_segment(
-        buf: &mut [u32],
-        stride: i32,
-        w: i32,
-        h: i32,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-        radius: f32,
-        alpha: f32,
-        r: f32,
-        g: f32,
-        b: f32,
-    ) {
-        let bx0 = ((x0.min(x1) - radius - 2.0).floor() as i32).max(0);
-        let bx1 = ((x0.max(x1) + radius + 2.0).ceil() as i32).min(w - 1);
-        let by0 = ((y0.min(y1) - radius - 2.0).floor() as i32).max(0);
-        let by1 = ((y0.max(y1) + radius + 2.0).ceil() as i32).min(h - 1);
-        let vx = x1 - x0;
-        let vy = y1 - y0;
-        let len_sq = vx * vx + vy * vy;
-        let outer = radius + 0.85;
-        let outer_sq = outer * outer;
-
-        for py in by0..=by1 {
-            let row_off = (py * stride) as usize;
-            let wy = (py as f32) + 0.5 - y0;
-            for px in bx0..=bx1 {
-                let wx = (px as f32) + 0.5 - x0;
-                let t = if len_sq > 1e-4 {
-                    ((wx * vx + wy * vy) / len_sq).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let dx = wx - t * vx;
-                let dy = wy - t * vy;
-                let dist_sq = dx * dx + dy * dy;
-                if dist_sq >= outer_sq {
-                    continue;
-                }
-                let dist = dist_sq.sqrt();
-                let cov = (radius + 0.8 - dist).clamp(0.0, 1.0) * alpha;
-                if cov <= 0.01 {
-                    continue;
-                }
-                let idx = row_off + (px as usize);
-                let dst = buf[idx];
-                let da = ((dst >> 24) & 0xff) as f32 / 255.0;
-                if cov > da {
-                    let pa = (cov * 255.0).round().clamp(0.0, 255.0) as u32;
-                    let pr = (r * cov).round().clamp(0.0, 255.0) as u32;
-                    let pg = (g * cov).round().clamp(0.0, 255.0) as u32;
-                    let pb = (b * cov).round().clamp(0.0, 255.0) as u32;
-                    buf[idx] = (pa << 24) | (pr << 16) | (pg << 8) | pb;
-                }
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -642,6 +669,80 @@ mod win_impl {
 mod tests {
     use super::*;
     use crate::display::hud_interval_for_display;
+
+    #[test]
+    fn partial_trail_uploads_match_full_redraws() {
+        use super::raster::{Pen, TrailRaster};
+
+        let mon = DisplayMetrics {
+            virtual_rect: (-640, -480, 640, 480),
+            ..DisplayMetrics::default()
+        };
+        let mut raster = TrailRaster::default();
+        let mut pixels = vec![0xdeadbeef; 256 * 256];
+        let mut uploaded = vec![0; pixels.len()];
+        let mut reference = vec![0; pixels.len()];
+        let mut points = vec![Point2::new(-110, -80)];
+        let mut pen = Pen {
+            argb: 0xdd00bfff,
+            radius: 5.625,
+        };
+        let mut layout = OverlayLayout {
+            origin_x: -130,
+            origin_y: -100,
+            width: 200,
+            height: 200,
+            pill_rect: Some((50, 70, 80, 32)),
+        };
+        for frame in 0..12 {
+            let mut label_changed = false;
+            match frame {
+                0 => points.push(Point2::new(40, 60)),
+                1 => points.push(Point2::new(50, 65)),
+                2 => points[2] = Point2::new(-40, 40), // Replace a temporary tip.
+                3 => layout.pill_rect = Some((60, 90, 80, 32)),
+                4 => label_changed = true,
+                5 => layout.pill_rect = None,
+                6 => points.push(Point2::new(20, -50)),
+                7 => points[0].y = -20, // A different stroke with the same length.
+                8 => pen.radius = 14.0,
+                9 => layout.origin_x -= 100,
+                10 => pen.argb = 0,
+                _ => raster.reset(),
+            }
+            let view = raster.viewport(layout, &mon, *points.last().unwrap(), 256, 256);
+            let update = raster.paint(&mut pixels, 256, view, &points, pen, label_changed);
+            TrailRaster::default().paint(&mut reference, 256, view, &points, pen, true);
+            if let Some((x, y, w, h)) = view.pill_rect {
+                // Simulate a label crossing the stroke without requiring GDI.
+                let color = if label_changed {
+                    0xff00ff00
+                } else {
+                    0xff0000ff
+                };
+                for row in y..y + h {
+                    let start = (row * 256 + x) as usize;
+                    let span = start..start + w as usize;
+                    reference[span.clone()].fill(color);
+                    if update.paint_pill {
+                        pixels[span].fill(color);
+                    }
+                }
+            }
+            let dirty = update.dirty;
+            if frame == 1 {
+                assert!(!update.full && !update.paint_pill && dirty.left > 0);
+            }
+            if frame == 11 {
+                assert!(update.full);
+            }
+            for row in dirty.top..dirty.bottom {
+                let span = (row * 256 + dirty.left) as usize..(row * 256 + dirty.right) as usize;
+                uploaded[span.clone()].copy_from_slice(&pixels[span]);
+            }
+            assert!(uploaded == reference, "mismatched pixels on frame {frame}");
+        }
+    }
 
     #[test]
     fn cross_monitor_and_asymmetric_4k_overlay_layout() {

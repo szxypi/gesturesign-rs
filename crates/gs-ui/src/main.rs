@@ -164,13 +164,17 @@ fn render_mouse_trail_hud(state: &mut UiState, tail: gs_core::Point2) {
         hide_trail_overlay();
         return;
     };
-    let mut pts = first_stroke.clone();
+    let mut pts = Vec::with_capacity(first_stroke.len() + 1);
+    pts.extend_from_slice(first_stroke);
     if pts.last().copied() != Some(tail) {
         pts.push(tail);
     }
     let label = if state.config.show_gesture_action_hint {
-        let win = state.active_mouse_window.clone().unwrap_or_default();
-        state.daemon.preview_mouse_gesture(std::slice::from_ref(&pts), &win)
+        let fallback = gs_core::WindowContext::default();
+        let win = state.active_mouse_window.as_ref().unwrap_or(&fallback);
+        state
+            .daemon
+            .preview_mouse_gesture(std::slice::from_ref(&pts), win)
             .map(|(g, act)| match act {
                 Some(a) => format!("{g} · {a}"),
                 None => g,
@@ -186,7 +190,12 @@ fn render_mouse_trail_hud(state: &mut UiState, tail: gs_core::Point2) {
         hide_trail_overlay();
         return;
     };
-    update_trail_overlay(&pts, argb, state.config.visual_feedback_width, label.as_deref());
+    update_trail_overlay(
+        &pts,
+        argb,
+        state.config.visual_feedback_width,
+        label.as_deref(),
+    );
 }
 
 fn has_valid_mouse_span(
@@ -217,26 +226,36 @@ fn flush_moved_batch(
     move_buf: &mut Vec<(gs_core::Point2, i64)>,
     shell_entity: &Entity<GestureSignShell>,
     last_hud_ms: &mut i64,
+    next: Option<&RawInputEvent>,
     cx: &mut App,
 ) {
-    if move_buf.is_empty() {
+    let Some(&(tail, tail_ts)) = move_buf.last() else {
         return;
-    }
-    let (tail, tail_ts) = move_buf[move_buf.len() - 1];
-    let hud_interval = monitor_metrics_at(tail.x, tail.y).hud_interval_ms;
-    let should_render = *last_hud_ms < 0 || tail_ts - *last_hud_ms >= hud_interval;
-    if should_render {
-        *last_hud_ms = tail_ts;
-    }
+    };
     shell_entity.update(cx, |shell, _| {
-        for &(pt, ts) in move_buf.iter() {
+        for (pt, ts) in move_buf.drain(..) {
             shell.state.daemon.capture.push_mouse_point(pt, ts);
         }
-        if should_render {
+        // Keep every sample for recognition. Skip the preview if the next
+        // queued event immediately hides the overlay.
+        if matches!(
+            next,
+            Some(
+                RawInputEvent::MouseUp { .. }
+                    | RawInputEvent::MouseCancel
+                    | RawInputEvent::MouseRockerBack { .. }
+                    | RawInputEvent::MouseWheelStep { .. }
+            )
+        ) {
+            return;
+        }
+        if *last_hud_ms < 0
+            || tail_ts - *last_hud_ms >= monitor_metrics_at(tail.x, tail.y).hud_interval_ms
+        {
+            *last_hud_ms = tail_ts;
             render_mouse_trail_hud(&mut shell.state, tail);
         }
     });
-    move_buf.clear();
 }
 
 fn handle_raw_input_batch(
@@ -254,12 +273,12 @@ fn handle_raw_input_batch(
                 move_buf.push((point, ts));
             }
             other => {
-                flush_moved_batch(move_buf, shell_entity, last_hud_ms, cx);
+                flush_moved_batch(move_buf, shell_entity, last_hud_ms, Some(&other), cx);
                 handle_raw_input_single(other, shell_entity, actuator, last_hud_ms, ts, cx);
             }
         }
     }
-    flush_moved_batch(move_buf, shell_entity, last_hud_ms, cx);
+    flush_moved_batch(move_buf, shell_entity, last_hud_ms, None, cx);
 }
 
 fn handle_raw_input_single(
