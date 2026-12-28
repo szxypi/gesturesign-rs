@@ -173,6 +173,34 @@ pub fn is_desktop_surface(class_name: &str, executable: &str) -> bool {
         && (executable.is_empty() || executable.eq_ignore_ascii_case("explorer.exe"))
 }
 
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Returns `true` when `exe` is a desktop web browser (excluding Office WebView2 host).
+#[must_use]
+pub fn is_browser_executable(exe: &str) -> bool {
+    if contains_ascii_ci(exe, b"msedgewebview2") {
+        return false;
+    }
+    let filename = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+    filename.eq_ignore_ascii_case("arc.exe")
+        || filename.eq_ignore_ascii_case("arc")
+        || contains_ascii_ci(exe, b"chrome")
+        || contains_ascii_ci(exe, b"chromium")
+        || contains_ascii_ci(exe, b"msedge")
+        || contains_ascii_ci(exe, b"firefox")
+        || contains_ascii_ci(exe, b"brave")
+        || contains_ascii_ci(exe, b"vivaldi")
+        || contains_ascii_ci(exe, b"opera")
+}
+
 /// Application profile entry containing match criteria and associated actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppRule {

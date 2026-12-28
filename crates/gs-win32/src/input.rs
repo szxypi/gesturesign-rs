@@ -12,6 +12,8 @@ struct RuntimeHookPolicy {
     pie_hotkey: String,
     config: MouseHookConfig,
     ignore_fullscreen: bool,
+    smart_passthrough: bool,
+    wheel_volume_global: bool,
     need_title: bool,
     apps: ApplicationManager,
 }
@@ -26,6 +28,8 @@ fn policy_lock() -> &'static RwLock<RuntimeHookPolicy> {
             pie_hotkey: AppConfig::default().quick_actions_hotkey,
             config: MouseHookConfig::default(),
             ignore_fullscreen: false,
+            smart_passthrough: true,
+            wheel_volume_global: false,
             need_title: false,
             apps: ApplicationManager::default(),
         })
@@ -61,9 +65,12 @@ pub fn set_mouse_hook_runtime(config: &AppConfig, apps: &ApplicationManager) {
                     drag_threshold_px: config.mouse_drag_threshold,
                     rocker_enabled: config.mouse_rocker_enabled,
                     wheel_enabled: config.mouse_wheel_tab_switch,
+                    hold_passthrough_ms: i64::from(config.mouse_hold_passthrough_ms),
                     watchdog_ms: 8000,
                 },
                 ignore_fullscreen: config.ignore_fullscreen || config.ignore_fullscreen_video,
+                smart_passthrough: config.smart_passthrough,
+                wheel_volume_global: config.mouse_wheel_volume_global,
                 need_title,
                 apps,
             };
@@ -243,11 +250,16 @@ mod win_impl {
     const MI_WP_SIGNATURE_MASK: usize = 0xFFFF_FF00;
     const MI_WP_SIGNATURE_VAL: usize = 0xFF51_5700;
 
+    enum Replay {
+        Click(MouseButton, Point2),
+        Press(MouseButton),
+    }
+
     static HOOK_TX: OnceLock<Mutex<Sender<RawInputEvent>>> = OnceLock::new();
     static HOOK_WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
     static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
     static HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
-    static REPLAY_QUEUE: OnceLock<Mutex<VecDeque<(MouseButton, Point2)>>> = OnceLock::new();
+    static REPLAY_QUEUE: OnceLock<Mutex<VecDeque<Replay>>> = OnceLock::new();
 
     thread_local! {
         static HOOK_MACHINE: RefCell<MouseHookMachine> = const { RefCell::new(MouseHookMachine::new()) };
@@ -284,7 +296,7 @@ mod win_impl {
         monotonic_ms()
     }
 
-    fn replay_queue() -> &'static Mutex<VecDeque<(MouseButton, Point2)>> {
+    fn replay_queue() -> &'static Mutex<VecDeque<Replay>> {
         REPLAY_QUEUE.get_or_init(|| Mutex::new(VecDeque::with_capacity(8)))
     }
 
@@ -400,10 +412,34 @@ mod win_impl {
         vk != 0 && is_vk_down(vk)
     }
 
-    pub fn enqueue_replay(button: MouseButton, pt: Point2) {
-        if let Ok(mut q) = replay_queue().lock() {
-            q.push_back((button, pt));
+    fn mouse_button_flags(button: MouseButton) -> (
+        windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+        windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+        u32,
+    ) {
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        match button {
+            MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0_u32),
+            MouseButton::XButton1 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1_u32),
+            MouseButton::XButton2 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2_u32),
+            MouseButton::Left => {
+                if swapped {
+                    (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0_u32)
+                } else {
+                    (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0_u32)
+                }
+            }
+            MouseButton::Right | MouseButton::None => {
+                if swapped {
+                    (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0_u32)
+                } else {
+                    (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0_u32)
+                }
+            }
         }
+    }
+
+    fn post_replay_message() {
         let hwnd_raw = HOOK_HWND.load(Ordering::Acquire);
         if hwnd_raw != 0 {
             let _ = unsafe {
@@ -417,42 +453,43 @@ mod win_impl {
         }
     }
 
+    pub fn enqueue_replay(button: MouseButton, pt: Point2) {
+        if let Ok(mut q) = replay_queue().lock() {
+            q.push_back(Replay::Click(button, pt));
+        }
+        post_replay_message();
+    }
+
+    fn enqueue_press(button: MouseButton) {
+        if let Ok(mut q) = replay_queue().lock() {
+            q.push_back(Replay::Press(button));
+        }
+        post_replay_message();
+    }
+
     fn flush_replay_clicks() {
         loop {
             let item = replay_queue()
                 .lock()
                 .ok()
                 .and_then(|mut q| q.pop_front());
-            let Some((button, pt)) = item else {
+            let Some(replay) = item else {
                 break;
             };
-            let mut cur = POINT::default();
-            let need_warp = !unsafe { GetCursorPos(&mut cur) }.is_ok()
-                || (cur.x - pt.x).abs() > 1
-                || (cur.y - pt.y).abs() > 1;
-            if need_warp {
-                let _ = unsafe { SetCursorPos(pt.x, pt.y) };
-            }
-            let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
-            let (down_flag, up_flag, data) = match button {
-                MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0_u32),
-                MouseButton::XButton1 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1_u32),
-                MouseButton::XButton2 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2_u32),
-                MouseButton::Left => {
-                    if swapped {
-                        (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0_u32)
-                    } else {
-                        (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0_u32)
-                    }
-                }
-                MouseButton::Right | MouseButton::None => {
-                    if swapped {
-                        (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0_u32)
-                    } else {
-                        (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0_u32)
-                    }
-                }
+            let (button, pt_opt) = match replay {
+                Replay::Click(button, pt) => (button, Some(pt)),
+                Replay::Press(button) => (button, None),
             };
+            if let Some(pt) = pt_opt {
+                let mut cur = POINT::default();
+                let need_warp = !unsafe { GetCursorPos(&mut cur) }.is_ok()
+                    || (cur.x - pt.x).abs() > 1
+                    || (cur.y - pt.y).abs() > 1;
+                if need_warp {
+                    let _ = unsafe { SetCursorPos(pt.x, pt.y) };
+                }
+            }
+            let (down_flag, up_flag, data) = mouse_button_flags(button);
             let make = |flags| INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
@@ -466,8 +503,13 @@ mod win_impl {
                     },
                 },
             };
-            let inputs = [make(down_flag), make(up_flag)];
-            unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+            if pt_opt.is_some() {
+                let inputs = [make(down_flag), make(up_flag)];
+                unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+            } else {
+                let inputs = [make(down_flag)];
+                unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+            }
         }
     }
 
@@ -693,8 +735,8 @@ mod win_impl {
 
                 // A repeated DOWN must reach the machine even over an ignored window.
                 let active = HOOK_MACHINE.with_borrow(MouseHookMachine::is_active);
-                let desktop_surface = if active {
-                    false
+                let (desktop_surface, wheel_allowed) = if active {
+                    (false, false)
                 } else {
                     if !cfg.enabled || is_chord_active(trigger) || has_open_popup_menu() {
                         return None;
@@ -703,16 +745,23 @@ mod win_impl {
                         point.x,
                         point.y,
                         policy.need_title,
-                        policy.ignore_fullscreen,
+                        policy.ignore_fullscreen || policy.smart_passthrough,
                     );
+                    let is_browser = gs_core::is_browser_executable(&probe.context.executable);
                     if probe.is_shell_surface
                         || probe.is_elevated_target
                         || (policy.ignore_fullscreen && probe.context.is_fullscreen)
+                        || (policy.smart_passthrough && probe.app_owns_pointer)
+                        || (policy.smart_passthrough
+                            && probe.is_borderless_fullscreen
+                            && !is_browser)
                         || policy.apps.is_window_ignored(&probe.context)
                     {
                         return None;
                     }
-                    probe.is_desktop_surface
+                    let wheel_allowed =
+                        cfg.wheel_enabled && (policy.wheel_volume_global || is_browser);
+                    (probe.is_desktop_surface, wheel_allowed)
                 };
                 let mon = monitor_metrics_at(point.x, point.y);
                 HookInput::TriggerDown {
@@ -722,6 +771,7 @@ mod win_impl {
                     dpi_scale_pct: mon.dpi_scale_pct,
                     injected_source: (info.flags & LLMHF_INJECTED) != 0 || mon.is_remote_session,
                     desktop_surface,
+                    wheel_allowed,
                 }
             }
         };
@@ -764,6 +814,9 @@ mod win_impl {
                     HookDecision::ReplayClickAndSuppress { button, point } => {
                         suppress = true;
                         enqueue_replay(button, point);
+                    }
+                    HookDecision::ReleaseHeldPress { button } => {
+                        enqueue_press(button);
                     }
                     HookDecision::FinishDragAndSuppress { button, point } => {
                         suppress = true;

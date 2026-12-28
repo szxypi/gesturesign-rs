@@ -16,6 +16,13 @@ pub struct SoftwarePresetGroup {
 /// Group ID for the built-in non-Chrome browser exclusion preset group.
 pub const OTHER_BROWSERS_GROUP_ID: &str = "其他浏览器 (除 Chrome 外)";
 
+/// Group ID for the built-in CAD and 3D modeling software exclusion preset group.
+pub const CAD_3D_GROUP_ID: &str = "CAD 与三维建模";
+
+/// Preset groups excluded by default for cross-app mouse compatibility.
+pub const DEFAULT_COMPAT_GROUP_IDS: &[&str] =
+    &["游戏与启动器", CAD_3D_GROUP_ID, "远程桌面与虚拟机"];
+
 /// Built-in common software groups shown in the Ignored Applications view.
 pub const PRESET_GROUPS: &[SoftwarePresetGroup] = &[
     SoftwarePresetGroup {
@@ -42,13 +49,22 @@ pub const PRESET_GROUPS: &[SoftwarePresetGroup] = &[
     },
     SoftwarePresetGroup {
         id: "游戏与启动器",
-        description: "Steam / Epic / 英雄联盟 / CS2 / 原神",
+        description: "Steam / Epic / LOL / CS2 / 原神 / 无畏契约 / Dota 2 / PUBG / 永劫无间 / OW / GTA5 / Apex / 星铁 / Minecraft",
         processes: &[
             ("Steam 客户端", "steam.exe"),
             ("Epic 游戏启动器", "EpicGamesLauncher.exe"),
             ("英雄联盟", "League of Legends.exe"),
             ("反恐精英 2 (CS2)", "cs2.exe"),
             ("原神", "YuanShen.exe"),
+            ("无畏契约", "VALORANT-Win64-Shipping.exe"),
+            ("Dota 2", "dota2.exe"),
+            ("绝地求生 (PUBG)", "TslGame.exe"),
+            ("永劫无间", "NarakaBladepoint.exe"),
+            ("守望先锋", "Overwatch.exe"),
+            ("侠盗猎车手 5 (GTA5)", "GTA5.exe"),
+            ("Apex 英雄", "r5apex.exe"),
+            ("崩坏：星穹铁道", "StarRail.exe"),
+            ("我的世界 (基岩版)", "Minecraft.Windows.exe"),
         ],
     },
     SoftwarePresetGroup {
@@ -62,13 +78,42 @@ pub const PRESET_GROUPS: &[SoftwarePresetGroup] = &[
         ],
     },
     SoftwarePresetGroup {
+        id: CAD_3D_GROUP_ID,
+        description: "AutoCAD / SolidWorks / 3ds Max / Maya / SketchUp / Rhino / Revit / CATIA / 中望 / 浩辰 / C4D / ZBrush / Unity / UE / Blender",
+        processes: &[
+            ("AutoCAD", "acad.exe"),
+            ("SolidWorks", "SLDWORKS.exe"),
+            ("3ds Max", "3dsmax.exe"),
+            ("Autodesk Maya", "maya.exe"),
+            ("SketchUp", "SketchUp.exe"),
+            ("Rhinoceros", "Rhino.exe"),
+            ("Autodesk Revit", "Revit.exe"),
+            ("CATIA", "CNEXT.exe"),
+            ("中望CAD", "ZWCAD.exe"),
+            ("浩辰CAD", "gcad.exe"),
+            ("Cinema 4D", "Cinema 4D.exe"),
+            ("ZBrush", "ZBrush.exe"),
+            ("Unity 编辑器", "Unity.exe"),
+            ("Unreal 编辑器", "UnrealEditor.exe"),
+            ("Blender 3D", "blender.exe"),
+        ],
+    },
+    SoftwarePresetGroup {
         id: "远程桌面与虚拟机",
-        description: "微软远程桌面 / VMware / VirtualBox / RustDesk",
+        description: "MSTSC / VMware / VirtualBox / RustDesk / ToDesk / 向日葵 / AnyDesk / TeamViewer / Parsec / Hyper-V / Horizon / Moonlight",
         processes: &[
             ("微软远程桌面 (MSTSC)", "mstsc.exe"),
             ("VMware Workstation", "vmware.exe"),
             ("VirtualBox 虚拟机", "VirtualBoxVM.exe"),
             ("RustDesk 远程桌面", "rustdesk.exe"),
+            ("ToDesk 远程控制", "ToDesk.exe"),
+            ("向日葵远程控制", "SunloginClient.exe"),
+            ("AnyDesk 远程桌面", "AnyDesk.exe"),
+            ("TeamViewer", "TeamViewer.exe"),
+            ("Parsec 串流", "parsecd.exe"),
+            ("Hyper-V 虚拟机连接", "vmconnect.exe"),
+            ("VMware Horizon Client", "vmware-view.exe"),
+            ("Moonlight 串流", "Moonlight.exe"),
         ],
     },
     SoftwarePresetGroup {
@@ -105,6 +150,17 @@ pub fn other_browsers_preset() -> &'static SoftwarePresetGroup {
         .iter()
         .find(|g| g.id == OTHER_BROWSERS_GROUP_ID)
         .expect("other browsers preset group must exist")
+}
+
+/// Adds missing default compatibility exclusion rules across games, CAD/3D, and remote desktop groups.
+pub fn add_default_compat_ignores(apps: &mut ApplicationManager) -> usize {
+    let mut added = 0_usize;
+    for group in PRESET_GROUPS {
+        if DEFAULT_COMPAT_GROUP_IDS.contains(&group.id) {
+            added += add_ignored_batch(apps, group.id, group.processes);
+        }
+    }
+    added
 }
 
 /// Normalizes a user-supplied executable token (`winword` -> `winword.exe`).

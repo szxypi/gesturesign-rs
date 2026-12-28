@@ -59,6 +59,15 @@ pub struct AppConfig {
     /// Enable holding mouse gesture button + wheel up/down to switch browser tabs / adjust volume.
     #[serde(default = "default_true")]
     pub mouse_wheel_tab_switch: bool,
+    /// Allow hold-trigger + wheel to adjust system volume outside browsers.
+    #[serde(default)]
+    pub mouse_wheel_volume_global: bool,
+    /// Automatically pass triggers through when the target owns the pointer or runs borderless fullscreen.
+    #[serde(default = "default_true")]
+    pub smart_passthrough: bool,
+    /// Hold-still delay (ms) after which dragging hands the native press to the target app (`0` disables).
+    #[serde(default = "default_hold_passthrough_ms")]
+    pub mouse_hold_passthrough_ms: u32,
     /// Order multi-finger strokes by start `(x, y)` globally.
     #[serde(default)]
     pub is_order_by_location: bool,
@@ -139,6 +148,9 @@ const fn default_min_dist() -> i32 {
 const fn default_drag_threshold() -> i32 {
     8
 }
+const fn default_hold_passthrough_ms() -> u32 {
+    600
+}
 const fn default_mouse_button() -> MouseButton {
     MouseButton::Right
 }
@@ -164,6 +176,9 @@ impl Default for AppConfig {
             mouse_drag_threshold: default_drag_threshold(),
             mouse_rocker_enabled: true,
             mouse_wheel_tab_switch: true,
+            mouse_wheel_volume_global: false,
+            smart_passthrough: true,
+            mouse_hold_passthrough_ms: default_hold_passthrough_ms(),
             is_order_by_location: false,
             mouse_gesture_button: default_mouse_button(),
             touchscreen_edge_exclusion_pct: 0,
@@ -184,7 +199,7 @@ impl Default for AppConfig {
             intent_ai_veto: false,
             quick_actions_hotkey: default_quick_hotkey(),
             run_at_startup: false,
-            defaults_version: 2,
+            defaults_version: 3,
         }
     }
 }
@@ -213,6 +228,9 @@ impl AppConfig {
         self.visual_feedback_width = self.visual_feedback_width.clamp(1.0, 32.0);
         self.minimum_point_distance = self.minimum_point_distance.clamp(1, 200);
         self.mouse_drag_threshold = self.mouse_drag_threshold.clamp(3, 40);
+        if self.mouse_hold_passthrough_ms != 0 {
+            self.mouse_hold_passthrough_ms = self.mouse_hold_passthrough_ms.clamp(200, 5000);
+        }
         self.touchscreen_edge_exclusion_pct = self.touchscreen_edge_exclusion_pct.min(20);
         if !self.touchpad_edge_width.is_finite() {
             self.touchpad_edge_width = default_edge_width();

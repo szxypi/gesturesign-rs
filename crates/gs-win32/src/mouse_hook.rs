@@ -2,6 +2,8 @@
 //! - Click replay vs drag suppression (`< drag_threshold_px` replays synthetic click)
 //! - High-resolution mouse wheel detent accumulator (`±120` per step)
 //! - Rocker combos (`Hold Trigger + Left Click` -> Back)
+//! - Hold-still passthrough (handing native press back to the target app after a delay)
+//! - Target-gated mouse wheel combos
 //! - 4px move jitter coalescing for 1000Hz–8000Hz gaming mice
 //! - Watchdog & physical-button auto-recovery across UAC / UIPI / elevated windows
 
@@ -20,6 +22,8 @@ pub struct MouseHookConfig {
     pub rocker_enabled: bool,
     /// Enable hold-trigger + mouse wheel step gesture.
     pub wheel_enabled: bool,
+    /// Hold-still delay (ms) before dragging hands the native press back to the app (`0` disables).
+    pub hold_passthrough_ms: i64,
     /// Watchdog timeout (ms) after which stale capture auto-resets.
     pub watchdog_ms: i64,
 }
@@ -32,6 +36,7 @@ impl Default for MouseHookConfig {
             drag_threshold_px: 8,
             rocker_enabled: true,
             wheel_enabled: true,
+            hold_passthrough_ms: 600,
             watchdog_ms: 8000,
         }
     }
@@ -56,6 +61,8 @@ pub enum HookInput {
         /// True when the cursor starts on the Windows Desktop (`Progman`/`WorkerW`), applying a higher
         /// right-click jitter floor so rapid desktop/icon right-clicks stay crisp and reliable.
         desktop_surface: bool,
+        /// True when this press is allowed to trigger hold-trigger + wheel gestures on the target window.
+        wheel_allowed: bool,
     },
     /// Pointer moved.
     Move {
@@ -123,6 +130,11 @@ pub enum HookDecision {
         /// Click coordinate.
         point: Point2,
     },
+    /// Emit one synthetic DOWN without UP or cursor warp, pass the current Move through, and let the real UP reach the app.
+    ReleaseHeldPress {
+        /// Button to press synthetically.
+        button: MouseButton,
+    },
     /// Gesture drag finished: emit `MouseUp(button, point)` and swallow raw UP (suppress context menu).
     FinishDragAndSuppress {
         /// Button that finished.
@@ -159,6 +171,9 @@ enum Phase {
     ComboConsumed {
         started_ms: i64,
     },
+    HeldPassThrough {
+        started_ms: i64,
+    },
 }
 
 const WHEEL_DETENT: i32 = 120;
@@ -187,6 +202,7 @@ pub struct MouseHookMachine {
     active_dpi_pct: u16,
     active_injected_source: bool,
     active_desktop_surface: bool,
+    active_wheel_allowed: bool,
     polled_trigger_down: bool,
 }
 
@@ -201,6 +217,7 @@ impl MouseHookMachine {
             active_dpi_pct: 100,
             active_injected_source: false,
             active_desktop_surface: false,
+            active_wheel_allowed: false,
             polled_trigger_down: false,
         }
     }
@@ -217,6 +234,7 @@ impl MouseHookMachine {
         self.active_dpi_pct = 100;
         self.active_injected_source = false;
         self.active_desktop_surface = false;
+        self.active_wheel_allowed = false;
         self.polled_trigger_down = false;
     }
 
@@ -236,7 +254,8 @@ impl MouseHookMachine {
             Phase::Idle => return false,
             Phase::PendingDown { started_ms, .. }
             | Phase::Dragging { started_ms, .. }
-            | Phase::ComboConsumed { started_ms } => started_ms,
+            | Phase::ComboConsumed { started_ms }
+            | Phase::HeldPassThrough { started_ms } => started_ms,
         };
         !self.active_injected_source && now_ms.saturating_sub(started_ms) > UIPI_GRACE_MS
     }
@@ -289,6 +308,7 @@ impl MouseHookMachine {
                 dpi_scale_pct,
                 injected_source,
                 desktop_surface,
+                wheel_allowed,
             } => {
                 // A second DOWN means the previous UP was missed. Pass the entire new
                 // click through so its UP cannot complete the abandoned gesture.
@@ -303,6 +323,7 @@ impl MouseHookMachine {
                 self.active_dpi_pct = dpi_scale_pct.clamp(100, 400);
                 self.active_injected_source = injected_source;
                 self.active_desktop_surface = desktop_surface;
+                self.active_wheel_allowed = wheel_allowed;
                 self.phase = Phase::PendingDown {
                     start: point,
                     started_ms: now_ms,
@@ -337,6 +358,14 @@ impl MouseHookMachine {
                     ) {
                         self.reset();
                         return HookDecision::ResetAndCancel;
+                    }
+                    if cfg.hold_passthrough_ms > 0
+                        && now_ms.saturating_sub(started_ms) >= cfg.hold_passthrough_ms
+                    {
+                        self.phase = Phase::HeldPassThrough { started_ms };
+                        return HookDecision::ReleaseHeldPress {
+                            button: cfg.trigger_button,
+                        };
                     }
                     self.phase = Phase::Dragging {
                         started_ms,
@@ -378,6 +407,19 @@ impl MouseHookMachine {
                         HookDecision::PassThrough
                     }
                 }
+                Phase::HeldPassThrough { started_ms } => {
+                    if self.is_stale_or_released(
+                        started_ms,
+                        now_ms,
+                        trigger_physically_down || !self.polled_trigger_down,
+                        cfg,
+                    ) {
+                        self.reset();
+                        HookDecision::ResetAndCancel
+                    } else {
+                        HookDecision::PassThrough
+                    }
+                }
                 Phase::Idle => HookDecision::PassThrough,
             },
             HookInput::TriggerUp { point } => {
@@ -385,7 +427,7 @@ impl MouseHookMachine {
                 // A rocker can release the trigger before the swallowed left button.
                 self.end_capture();
                 match phase {
-                    Phase::Idle => HookDecision::PassThrough,
+                    Phase::Idle | Phase::HeldPassThrough { .. } => HookDecision::PassThrough,
                     Phase::PendingDown { start, .. } => HookDecision::ReplayClickAndSuppress {
                         button: cfg.trigger_button,
                         point: start,
@@ -417,7 +459,7 @@ impl MouseHookMachine {
                         HookDecision::PassThrough
                     }
                 }
-                Phase::Idle => HookDecision::PassThrough,
+                Phase::Idle | Phase::HeldPassThrough { .. } => HookDecision::PassThrough,
             },
             HookInput::LeftUp(_) => {
                 if self.rocker_left_swallow_up {
@@ -440,7 +482,7 @@ impl MouseHookMachine {
                         self.reset();
                         return HookDecision::ResetAndCancel;
                     }
-                    if !cfg.wheel_enabled || delta == 0 {
+                    if !cfg.wheel_enabled || !self.active_wheel_allowed || delta == 0 {
                         return HookDecision::PassThrough;
                     }
                     self.wheel_accum += delta;
@@ -453,7 +495,7 @@ impl MouseHookMachine {
                     self.wheel_accum -= if up { WHEEL_DETENT } else { -WHEEL_DETENT };
                     HookDecision::TriggerWheelStepAndSuppress { up, point }
                 }
-                Phase::Idle => HookDecision::PassThrough,
+                Phase::Idle | Phase::HeldPassThrough { .. } => HookDecision::PassThrough,
             },
         }
     }
@@ -474,7 +516,7 @@ mod tests {
             chord_active: false,
             dpi_scale_pct: 100,
             injected_source: false,
-            desktop_surface: true,
+            desktop_surface: true, wheel_allowed: true,
         };
         let up = HookInput::TriggerUp { point: jitter };
         let wheel = |delta| HookInput::Wheel {
@@ -536,7 +578,7 @@ mod tests {
             chord_active: false,
             dpi_scale_pct: 100,
             injected_source: false,
-            desktop_surface: true,
+            desktop_surface: true, wheel_allowed: true,
         });
         let next_up = send(up);
 
@@ -565,7 +607,7 @@ mod tests {
                     chord_active: false,
                     dpi_scale_pct: 100,
                     injected_source: false,
-                    desktop_surface: false,
+                    desktop_surface: false, wheel_allowed: true,
                 },
                 cfg,
                 false
@@ -607,7 +649,7 @@ mod tests {
                     chord_active: false,
                     dpi_scale_pct: 100,
                     injected_source: false,
-                    desktop_surface: false,
+                    desktop_surface: false, wheel_allowed: true,
                 },
                 cfg,
                 false
@@ -683,7 +725,7 @@ mod tests {
             chord_active: false,
             dpi_scale_pct: 100,
             injected_source: false,
-            desktop_surface: false,
+            desktop_surface: false, wheel_allowed: true,
         };
         let left = HookInput::LeftDown {
             point,
@@ -757,7 +799,7 @@ mod tests {
                     chord_active: true,
                     dpi_scale_pct: 100,
                     injected_source: false,
-                    desktop_surface: false,
+                    desktop_surface: false, wheel_allowed: true,
                 },
                 cfg,
                 false
@@ -774,7 +816,7 @@ mod tests {
                     chord_active: false,
                     dpi_scale_pct: 100,
                     injected_source: false,
-                    desktop_surface: false,
+                    desktop_surface: false, wheel_allowed: true,
                 },
                 cfg,
                 false
@@ -855,7 +897,7 @@ mod tests {
                     chord_active: false,
                     dpi_scale_pct: 200,
                     injected_source: false,
-                    desktop_surface: false,
+                    desktop_surface: false, wheel_allowed: true,
                 },
                 cfg,
                 false
@@ -933,7 +975,7 @@ mod tests {
                     chord_active: false,
                     dpi_scale_pct: 100,
                     injected_source: true,
-                    desktop_surface: false,
+                    desktop_surface: false, wheel_allowed: true,
                 },
                 cfg,
                 false
@@ -992,7 +1034,7 @@ mod tests {
                     chord_active: false,
                     dpi_scale_pct: 100,
                     injected_source: true,
-                    desktop_surface: false,
+                    desktop_surface: false, wheel_allowed: true,
                 },
                 cfg,
                 false
@@ -1028,7 +1070,7 @@ mod tests {
                     chord_active: false,
                     dpi_scale_pct: 100,
                     injected_source: false,
-                    desktop_surface: true,
+                    desktop_surface: true, wheel_allowed: true,
                 },
                 cfg,
                 false
@@ -1070,7 +1112,7 @@ mod tests {
                     chord_active: false,
                     dpi_scale_pct: 100,
                     injected_source: false,
-                    desktop_surface: true,
+                    desktop_surface: true, wheel_allowed: true,
                 },
                 cfg,
                 false
@@ -1111,7 +1153,7 @@ mod tests {
             chord_active: false,
             dpi_scale_pct: 100,
             injected_source: false,
-            desktop_surface: true,
+            desktop_surface: true, wheel_allowed: true,
         };
         assert_eq!(sm.handle(down, cfg, false), HookDecision::SuppressOnly);
         assert!(matches!(
@@ -1120,5 +1162,157 @@ mod tests {
         ));
         sm.handle(motion(520, 3150, true), cfg, false);
         assert_eq!(sm.handle(motion(580, 3180, false), cfg, false), HookDecision::ResetAndCancel);
+    }
+
+    #[test]
+    fn hold_still_then_drag_hands_native_press_to_app() {
+        let cfg = MouseHookConfig::default();
+        let start = Point2::new(300, 300);
+        let jitter = Point2::new(303, 301);
+        let dragged = Point2::new(330, 300);
+        let down = HookInput::TriggerDown {
+            point: start,
+            now_ms: 1000,
+            chord_active: false,
+            dpi_scale_pct: 100,
+            injected_source: false,
+            desktop_surface: false,
+            wheel_allowed: true,
+        };
+        let mut sm = MouseHookMachine::new();
+        assert_eq!(sm.handle(down, cfg, false), HookDecision::SuppressOnly);
+        assert_eq!(
+            sm.handle(
+                HookInput::Move {
+                    point: jitter,
+                    now_ms: 1300,
+                    trigger_physically_down: true,
+                },
+                cfg,
+                false,
+            ),
+            HookDecision::PassThrough
+        );
+        assert_eq!(
+            sm.handle(
+                HookInput::Move {
+                    point: dragged,
+                    now_ms: 1700,
+                    trigger_physically_down: true,
+                },
+                cfg,
+                false,
+            ),
+            HookDecision::ReleaseHeldPress {
+                button: MouseButton::Right,
+            }
+        );
+        assert_eq!(
+            sm.handle(
+                HookInput::Wheel {
+                    delta: 120,
+                    point: dragged,
+                    now_ms: 1720,
+                    trigger_physically_down: true,
+                },
+                cfg,
+                false,
+            ),
+            HookDecision::PassThrough
+        );
+        assert_eq!(
+            sm.handle(
+                HookInput::LeftDown {
+                    point: dragged,
+                    now_ms: 1740,
+                    trigger_physically_down: true,
+                },
+                cfg,
+                false,
+            ),
+            HookDecision::PassThrough
+        );
+        assert_eq!(sm.handle(HookInput::LeftUp(dragged), cfg, false), HookDecision::PassThrough);
+        assert_eq!(
+            sm.handle(HookInput::TriggerUp { point: dragged }, cfg, false),
+            HookDecision::PassThrough
+        );
+        assert!(!sm.is_active());
+
+        let disabled_cfg = MouseHookConfig {
+            hold_passthrough_ms: 0,
+            ..cfg
+        };
+        assert_eq!(sm.handle(down, disabled_cfg, false), HookDecision::SuppressOnly);
+        assert_eq!(
+            sm.handle(
+                HookInput::Move {
+                    point: jitter,
+                    now_ms: 1300,
+                    trigger_physically_down: true,
+                },
+                disabled_cfg,
+                false,
+            ),
+            HookDecision::PassThrough
+        );
+        assert_eq!(
+            sm.handle(
+                HookInput::Move {
+                    point: dragged,
+                    now_ms: 1700,
+                    trigger_physically_down: true,
+                },
+                disabled_cfg,
+                false,
+            ),
+            HookDecision::StartDrag {
+                start,
+                current: dragged,
+            }
+        );
+    }
+
+    #[test]
+    fn wheel_gate_follows_target_window() {
+        let cfg = MouseHookConfig::default();
+        let point = Point2::new(200, 200);
+        let mut sm = MouseHookMachine::new();
+        assert_eq!(
+            sm.handle(
+                HookInput::TriggerDown {
+                    point,
+                    now_ms: 1000,
+                    chord_active: false,
+                    dpi_scale_pct: 100,
+                    injected_source: false,
+                    desktop_surface: false,
+                    wheel_allowed: false,
+                },
+                cfg,
+                false,
+            ),
+            HookDecision::SuppressOnly
+        );
+        assert_eq!(
+            sm.handle(
+                HookInput::Wheel {
+                    delta: 120,
+                    point,
+                    now_ms: 1050,
+                    trigger_physically_down: true,
+                },
+                cfg,
+                false,
+            ),
+            HookDecision::PassThrough
+        );
+        assert_eq!(
+            sm.handle(HookInput::TriggerUp { point }, cfg, false),
+            HookDecision::ReplayClickAndSuppress {
+                button: MouseButton::Right,
+                point,
+            }
+        );
     }
 }

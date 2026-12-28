@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 const DEFAULT_MOUSE_GESTURES_JSON: &str = include_str!("../../../assets/defaults/MouseGestures.gest");
 const DEFAULT_GESTURES_JSON: &str = include_str!("../../../assets/defaults/Gestures.gest");
 const DEFAULT_ACTIONS_JSON: &str = include_str!("../../../assets/defaults/MouseActions.gsa");
-const CURRENT_DEFAULTS_VERSION: u32 = 2;
+const CURRENT_DEFAULTS_VERSION: u32 = 3;
 
 /// Primary navigation sections matching GestureSign V2 WinUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -335,6 +335,12 @@ fn merge_pending_defaults(
         }
     }
 
+    if from_version < 3
+        && crate::pages::ignored_presets::add_default_compat_ignores(apps) > 0
+    {
+        apps_changed = true;
+    }
+
     (gest_changed, apps_changed)
 }
 
@@ -367,6 +373,9 @@ impl UiState {
         } else {
             ApplicationManager::from_json_str(DEFAULT_ACTIONS_JSON).unwrap_or_default()
         };
+        if !apps_on_disk {
+            crate::pages::ignored_presets::add_default_compat_ignores(&mut apps);
+        }
 
         if (cfg_on_disk || apps_on_disk) && config.defaults_version < CURRENT_DEFAULTS_VERSION {
             let (g_changed, a_changed) =
@@ -1179,6 +1188,28 @@ mod tests {
             executable: "firefox.exe".into(),
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn merge_defaults_v3_adds_compat_ignores_idempotently() {
+        let mut gm = GestureManager::new(vec![]);
+        let mut am = ApplicationManager::default();
+
+        let (_, apps_changed) = merge_pending_defaults(&mut gm, &mut am, 2);
+        assert!(apps_changed);
+        for exe in ["acad.exe", "mstsc.exe"] {
+            assert!(
+                am.rules.iter().any(|r| {
+                    r.kind == AppTargetKind::Ignored
+                        && r.is_enabled
+                        && r.match_string.eq_ignore_ascii_case(exe)
+                }),
+                "missing default ignored rule for {exe}"
+            );
+        }
+
+        let (_, second_changed) = merge_pending_defaults(&mut gm, &mut am, 2);
+        assert!(!second_changed);
     }
 
     #[test]

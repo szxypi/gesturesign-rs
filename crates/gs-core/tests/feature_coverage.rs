@@ -539,3 +539,14 @@ fn disabled_user_app_rule_falls_back_to_global() {
         Some("GlobalAction")
     );
 }
+
+#[test]
+fn browser_executable_detection_avoids_arc_substring_false_positives() {
+    use gs_core::is_browser_executable;
+
+    assert!(!is_browser_executable("SearchHost.exe"));
+    assert!(!is_browser_executable("msedgewebview2.exe"));
+    assert!(is_browser_executable("arc.exe"));
+    assert!(is_browser_executable("C:\\Users\\test\\AppData\\Arc\\arc.exe"));
+    assert!(is_browser_executable("C:\\x\\chrome.exe"));
+}

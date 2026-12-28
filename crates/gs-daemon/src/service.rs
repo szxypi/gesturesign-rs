@@ -5,6 +5,7 @@ use gs_core::{
     AppConfig, ApplicationManager, GestureManager, IntentFeatures, IntentFrame, IntentModel,
     IntentPoint, IntentSample, IntentTrace, Point2, TouchPadTipTapRecognizer, WindowContext,
 };
+pub use gs_core::is_browser_executable;
 use gs_plugins::{
     CommandContext, ExecutionReport, HotKeySettings, PlatformActuator, VolumeMethod,
     execute_command_chain,
@@ -257,6 +258,9 @@ impl DaemonState {
             }
             return None;
         }
+        if !self.config.mouse_wheel_volume_global {
+            return None;
+        }
         let method = if up {
             VolumeMethod::VolumeUp
         } else {
@@ -462,30 +466,4 @@ impl DaemonState {
                 .collect(),
         }
     }
-}
-
-fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
-}
-
-/// Returns `true` when `exe` is a desktop web browser (excluding Office WebView2 host).
-#[must_use]
-pub fn is_browser_executable(exe: &str) -> bool {
-    if contains_ascii_ci(exe, b"msedgewebview2") {
-        return false;
-    }
-    contains_ascii_ci(exe, b"chrome")
-        || contains_ascii_ci(exe, b"chromium")
-        || contains_ascii_ci(exe, b"msedge")
-        || contains_ascii_ci(exe, b"firefox")
-        || contains_ascii_ci(exe, b"brave")
-        || contains_ascii_ci(exe, b"vivaldi")
-        || contains_ascii_ci(exe, b"opera")
-        || contains_ascii_ci(exe, b"arc")
 }

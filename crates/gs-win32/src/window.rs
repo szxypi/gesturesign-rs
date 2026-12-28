@@ -16,6 +16,10 @@ pub struct HookWindowProbe {
     /// True when the root window's process has a higher integrity level than GestureSign itself.
     /// Synthetic `SendInput` replay is blocked by UIPI for such windows, so pass them through untouched.
     pub is_elevated_target: bool,
+    /// True when the cursor is hidden, clipped, captured by the target thread, or in menu/move-size mode.
+    pub app_owns_pointer: bool,
+    /// True when the window covers its monitor without a full caption or resizable frame.
+    pub is_borderless_fullscreen: bool,
 }
 
 pub use gs_core::app::is_desktop_surface;
@@ -190,11 +194,14 @@ mod win_impl {
         PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor,
-        GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
-        IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
-        WS_EX_TOOLWINDOW, WindowFromPoint,
+        BringWindowToTop, CURSOR_SHOWING, CURSORINFO, EnumWindows, GA_ROOT, GUI_INMENUMODE,
+        GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO, GW_OWNER,
+        GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetClipCursor, GetCursorInfo,
+        GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindow, GetWindowLongW,
+        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        IsHungAppWindow, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        WS_CAPTION, WS_EX_TOOLWINDOW, WS_THICKFRAME, WindowFromPoint,
     };
     use windows::core::{BOOL, PWSTR};
 
@@ -260,15 +267,56 @@ mod win_impl {
         let is_desktop =
             !is_shell_surface && is_desktop_surface(&context.class_name, &context.executable);
         let mut pid: u32 = 0;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         let is_elevated_target = !is_shell_surface && pid != 0 && process_is_more_privileged(pid);
+        let app_owns_pointer = !is_shell_surface && pointer_owned_by_app(tid);
+        let is_borderless_fullscreen = context.is_fullscreen && {
+            let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+            (style & WS_CAPTION.0) != WS_CAPTION.0 && (style & WS_THICKFRAME.0) == 0
+        };
         HookWindowProbe {
             hwnd: hwnd.0 as isize,
             context,
             is_shell_surface,
             is_desktop_surface: is_desktop,
             is_elevated_target,
+            app_owns_pointer,
+            is_borderless_fullscreen,
         }
+    }
+
+    fn pointer_owned_by_app(tid: u32) -> bool {
+        let mut ci = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetCursorInfo(&mut ci) }.is_ok() && (ci.flags.0 & CURSOR_SHOWING.0) == 0 {
+            return true;
+        }
+        let mut clip = RECT::default();
+        if unsafe { GetClipCursor(&mut clip) }.is_ok() {
+            let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+            let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+            let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+            let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+            if clip.left > vx || clip.top > vy || clip.right < vx + vw || clip.bottom < vy + vh {
+                return true;
+            }
+        }
+        if tid != 0 {
+            let mut gti = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetGUIThreadInfo(tid, &mut gti) }.is_ok() {
+                let busy_flags =
+                    GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_INMOVESIZE | GUI_SYSTEMMENUMODE;
+                if !gti.hwndCapture.0.is_null() || (gti.flags & busy_flags).0 != 0 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn bring_hwnd_to_front(hwnd: HWND) {

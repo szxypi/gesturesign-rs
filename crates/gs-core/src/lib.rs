@@ -23,7 +23,7 @@ mod turn_evidence;
 
 pub use app::{
     Action, AppRule, AppTargetKind, ApplicationManager, CommandSpec, ContinuousGesture,
-    DeviceFlags, MatchUsing, MouseButton, WindowContext,
+    DeviceFlags, MatchUsing, MouseButton, WindowContext, is_browser_executable,
 };
 pub use config::{AppConfig, DataLocation, ThemeMode};
 pub use gesture::{Gesture, GestureMatch, GestureManager, PointPattern};

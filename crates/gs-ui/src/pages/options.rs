@@ -50,6 +50,31 @@ pub fn render(shell: &GestureSignShell, cx: &mut Context<GestureSignShell>) -> A
         );
     }
 
+    let hold_delays = [
+        (0_u32, "关闭"),
+        (400_u32, "400ms"),
+        (600_u32, "600ms (默认)"),
+        (1000_u32, "1000ms"),
+    ];
+    let mut hold_row = div().flex().flex_wrap().items_center().gap(px(8.0)).child(
+        div()
+            .text_size(px(theme.meta_px()))
+            .text_color(theme.muted)
+            .child("按住静止后再拖动＝原生右键拖拽："),
+    );
+    for (idx, (delay_ms, label)) in hold_delays.into_iter().enumerate() {
+        let active = state.config.mouse_hold_passthrough_ms == delay_ms;
+        hold_row = hold_row.child(
+            action_btn(("mhold", idx), label, active, theme).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.state.config.mouse_hold_passthrough_ms = delay_ms;
+                    this.state.sync_config();
+                    cx.notify();
+                },
+            )),
+        );
+    }
+
     let theme_modes = [
         (ThemeMode::Light, "浅色 (默认)"),
         (ThemeMode::Dark, "深色"),
@@ -130,6 +155,7 @@ pub fn render(shell: &GestureSignShell, cx: &mut Context<GestureSignShell>) -> A
                 )
                 .child(mouse_row)
                 .child(drag_row)
+                .child(hold_row)
                 .child(
                     div()
                         .flex()
@@ -154,8 +180,8 @@ pub fn render(shell: &GestureSignShell, cx: &mut Context<GestureSignShell>) -> A
                         .child(
                             toggle_row(
                                 "opt-wheel-tab",
-                                "按住右键 + 滚轮切标签 / 调音量",
-                                "在 Chrome / Edge / Firefox 内滚动切换标签页，其余窗口平滑调节音量",
+                                "按住右键 + 滚轮切换浏览器标签",
+                                "仅在 Chrome 等浏览器内生效，其他窗口的滚轮保持原样",
                                 state.config.mouse_wheel_tab_switch,
                                 theme,
                             )
@@ -167,6 +193,44 @@ pub fn render(shell: &GestureSignShell, cx: &mut Context<GestureSignShell>) -> A
                                 cx.notify();
                             })),
                         )
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(10.0))
+                        .child(
+                            toggle_row(
+                                "opt-wheel-volume",
+                                "其他窗口按住右键 + 滚轮调节音量",
+                                "默认关闭，避免干扰看图、设计和游戏软件",
+                                state.config.mouse_wheel_volume_global,
+                                theme,
+                            )
+                            .flex_1()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.config.mouse_wheel_volume_global =
+                                    !this.state.config.mouse_wheel_volume_global;
+                                this.state.sync_config();
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            toggle_row(
+                                "opt-smart-pass",
+                                "智能透传（推荐）",
+                                "全屏游戏、隐藏或锁定鼠标指针、正在拖动或打开菜单的程序，右键直接交还应用",
+                                state.config.smart_passthrough,
+                                theme,
+                            )
+                            .flex_1()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.config.smart_passthrough =
+                                    !this.state.config.smart_passthrough;
+                                this.state.sync_config();
+                                cx.notify();
+                            })),
+                        ),
                 )
                 .child(
                     div()
