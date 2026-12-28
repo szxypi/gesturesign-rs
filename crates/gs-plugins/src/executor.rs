@@ -32,6 +32,10 @@ pub struct ExecutionReport {
 pub trait PlatformActuator {
     /// Sends a keyboard shortcut combination.
     fn send_hotkey(&self, settings: &HotKeySettings) -> Result<(), String>;
+    /// Scrolls the region at the gesture origin to the edge specified by Home or End.
+    fn scroll_page_at(&self, _point: (i32, i32), key: &HotKeySettings) -> Result<(), String> {
+        self.send_hotkey(key)
+    }
     /// Types a Unicode string via `SendInput`.
     fn send_text(&self, text: &str) -> Result<(), String>;
     /// Performs a mouse action at `point`.
@@ -129,7 +133,8 @@ pub fn execute_command_chain(
     }
 
     if action.activate_window != Some(false)
-        && !ctx.target_window.executable.is_empty()
+        && (!ctx.target_window.executable.is_empty()
+            || gs_core::app::is_desktop_surface(&ctx.target_window.class_name, ""))
         && action.commands.iter().any(|c| {
             c.is_enabled
                 && matches!(
@@ -145,8 +150,10 @@ pub fn execute_command_chain(
                         | PluginKind::ActivateWindow
                 )
         })
+        && let Err(err) = actuator.focus_window_at(ctx.start_point)
     {
-        let _ = actuator.focus_window_at(ctx.start_point);
+        report.errors.push(err);
+        return report;
     }
 
     for cmd in &action.commands {
@@ -157,7 +164,11 @@ pub fn execute_command_chain(
         let res = match kind {
             PluginKind::HotKey | PluginKind::KeyDownKeyUp => {
                 let s: HotKeySettings = parse_settings(cmd);
-                actuator.send_hotkey(&s)
+                if kind == PluginKind::HotKey && is_chrome_scroll_preset(action, ctx, &s) {
+                    actuator.scroll_page_at(ctx.start_point, &s)
+                } else {
+                    actuator.send_hotkey(&s)
+                }
             }
             PluginKind::SendKeystrokes => actuator.send_text(&cmd.command_settings),
             PluginKind::MouseActions => {
@@ -249,6 +260,19 @@ pub fn execute_command_chain(
         }
     }
     report
+}
+
+// Existing .gsa files store the two scroll presets as plain navigation keys.
+fn is_chrome_scroll_preset(action: &Action, ctx: &CommandContext, key: &HotKeySettings) -> bool {
+    let exe = &ctx.target_window.executable;
+    (exe.eq_ignore_ascii_case("chrome.exe") || exe.eq_ignore_ascii_case("chromium.exe"))
+        && action.activate_window != Some(false)
+        && action.commands.len() == 1
+        && !key.control && !key.shift && !key.windows && !key.alt && !key.send_by_keybd_event
+        && matches!(
+            (action.name.as_str(), action.gesture_name.as_str(), key.key_codes.as_slice()),
+            ("滚动到页面顶部", "上滑", [0x24]) | ("滚动到页面底部", "下滑", [0x23])
+        )
 }
 
 fn infer_script_engine(path: &str) -> ScriptEngine {

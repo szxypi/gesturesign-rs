@@ -23,6 +23,11 @@ impl PlatformActuator for Win32Actuator {
         }
     }
 
+    #[cfg(windows)]
+    fn scroll_page_at(&self, point: (i32, i32), key: &HotKeySettings) -> Result<(), String> {
+        actuator_win::scroll_page_at(point, key)
+    }
+
     fn send_text(&self, text: &str) -> Result<(), String> {
         #[cfg(windows)]
         {
@@ -155,8 +160,7 @@ impl PlatformActuator for Win32Actuator {
     }
 
     fn focus_window_at(&self, point: (i32, i32)) -> Result<(), String> {
-        crate::window::focus_root_window_at_point(point.0, point.1);
-        Ok(())
+        crate::window::try_focus_root_window_at_point(point.0, point.1)
     }
 
     fn smart_browser_or_window(&self, kind: PluginKind, is_browser: bool) -> Result<(), String> {

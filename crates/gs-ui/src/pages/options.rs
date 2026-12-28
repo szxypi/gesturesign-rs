@@ -167,11 +167,33 @@ pub fn render(shell: &GestureSignShell, cx: &mut Context<GestureSignShell>) -> A
                                 cx.notify();
                             })),
                         )
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(10.0))
+                        .child(
+                            toggle_row(
+                                "opt-mouse-trail",
+                                "鼠标手势轨迹",
+                                "按住手势触发键拖动时显示鼠标轨迹",
+                                state.config.show_mouse_trail,
+                                theme,
+                            )
+                            .flex_1()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.config.show_mouse_trail =
+                                    !this.state.config.show_mouse_trail;
+                                this.state.sync_config();
+                                cx.notify();
+                            })),
+                        )
                         .child(
                             toggle_row(
                                 "opt-trail-hud",
-                                "鼠标手势实时轨迹与动作提示浮层",
-                                "按住右键滑动时在屏幕绘出流畅轨迹并即时预览匹配的动作名",
+                                "动作提示",
+                                "拖动时预览匹配的手势和动作名称",
                                 state.config.show_gesture_action_hint,
                                 theme,
                             )

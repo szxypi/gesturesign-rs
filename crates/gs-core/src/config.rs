@@ -41,7 +41,10 @@ pub struct AppConfig {
     /// Visual trail stroke width in logical px (`1..=32`).
     #[serde(default = "default_trail_width")]
     pub visual_feedback_width: f32,
-    /// Display recognized action name HUD banner & live mouse trail during capture.
+    /// Draw the pointer path during a gesture, independently of the action hint.
+    #[serde(default = "default_true")]
+    pub show_mouse_trail: bool,
+    /// Display the recognized gesture and action during capture.
     #[serde(default = "default_true")]
     pub show_gesture_action_hint: bool,
     /// Minimum Euclidean pixel delta before appending a captured sample.
@@ -155,6 +158,7 @@ impl Default for AppConfig {
             recognition_enabled: true,
             visual_feedback_color: default_trail_color(),
             visual_feedback_width: default_trail_width(),
+            show_mouse_trail: true,
             show_gesture_action_hint: true,
             minimum_point_distance: default_min_dist(),
             mouse_drag_threshold: default_drag_threshold(),

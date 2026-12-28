@@ -166,6 +166,13 @@ pub struct WindowContext {
     pub is_fullscreen: bool,
 }
 
+/// Identifies the Windows desktop, including hosts whose process name is unavailable.
+#[must_use]
+pub fn is_desktop_surface(class_name: &str, executable: &str) -> bool {
+    matches!(class_name, "Progman" | "WorkerW" | "SHELLDLL_DefView")
+        && (executable.is_empty() || executable.eq_ignore_ascii_case("explorer.exe"))
+}
+
 /// Application profile entry containing match criteria and associated actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppRule {
@@ -216,6 +223,14 @@ impl AppRule {
     pub fn matches_window(&self, win: &WindowContext) -> bool {
         if self.kind == AppTargetKind::Global || self.match_using == MatchUsing::All {
             return true;
+        }
+        // Explorer also owns the desktop. Keep its folder shortcuts off the desktop,
+        // while honoring exclusions and rules explicitly matching a desktop class/title.
+        if self.kind == AppTargetKind::User
+            && self.match_using == MatchUsing::Executable
+            && is_desktop_surface(&win.class_name, &win.executable)
+        {
+            return false;
         }
         let target = match self.match_using {
             MatchUsing::WindowClass => win.class_name.as_str(),

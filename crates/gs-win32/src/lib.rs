@@ -14,6 +14,7 @@ pub mod display;
 pub mod input;
 pub mod ipc;
 pub mod mouse_hook;
+pub mod pie;
 pub mod trail_overlay;
 pub mod window;
 

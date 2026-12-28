@@ -154,11 +154,12 @@ pub fn render(shell: &GestureSignShell, cx: &mut Context<GestureSignShell>) -> A
                 } else {
                     theme.text
                 })
-                .child(if batch_text.is_empty() {
-                    "点击此处输入多个进程名，例如: winword.exe; excel.exe, powerpnt".to_string()
-                } else {
-                    batch_text.clone()
-                }),
+                .child(state.field_text(
+                    ActiveTextInput::BatchIgnored,
+                    &batch_text,
+                    "点击此处输入多个进程名，例如: winword.exe; excel.exe, powerpnt",
+                    cx,
+                )),
         );
 
     if !batch_text.is_empty() {

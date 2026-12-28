@@ -73,17 +73,12 @@ pub fn render_action_detail(
     let bound_gesture_idx = bound_gesture.map(|(i, _)| i);
 
     let name_editing = state.active_input == Some(ActiveTextInput::ActionName);
-    let name_display = if act.name.is_empty() {
-        if name_editing {
-            "▏".to_string()
-        } else {
-            "点击此处输入动作名称...".to_string()
-        }
-    } else if name_editing {
-        format!("{}▏", act.name)
-    } else {
-        act.name.clone()
-    };
+    let name_display = state.field_text(
+        ActiveTextInput::ActionName,
+        &act.name,
+        "点击此处输入动作名称...",
+        cx,
+    );
 
     let action_name_box = div()
         .id("act-name-input")
@@ -589,17 +584,12 @@ pub fn render_action_detail(
         let stroke_w = state.config.visual_feedback_width.clamp(2.0, 14.0);
         let matched_name = state.pad_preview_match.clone();
         let draft_editing = state.active_input == Some(ActiveTextInput::DraftName);
-        let draft_display = if state.draft_name.is_empty() {
-            if draft_editing {
-                "▏".to_string()
-            } else {
-                "可选：点击输入新手势名称（留空自动生成）...".to_string()
-            }
-        } else if draft_editing {
-            format!("{}▏", state.draft_name)
-        } else {
-            state.draft_name.clone()
-        };
+        let draft_display = state.field_text(
+            ActiveTextInput::DraftName,
+            &state.draft_name,
+            "可选：点击输入新手势名称（留空自动生成）...",
+            cx,
+        );
 
         let mut draw_row = div()
             .flex()

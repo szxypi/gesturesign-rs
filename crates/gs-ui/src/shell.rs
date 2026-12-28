@@ -13,6 +13,8 @@ use gpui::{
 };
 use gs_win32::is_xbox_fullscreen_active;
 
+mod text_input;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActiveScrollbar {
     Sidebar,
@@ -222,7 +224,11 @@ impl GestureSignShell {
         })
     }
 
-    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.composition.is_some() {
+            // Candidate selection, cancellation and editing belong to the IME.
+            return;
+        }
         if ev.keystroke.key == "escape" && self.state.show_pie_overlay {
             self.state.show_pie_overlay = false;
             cx.notify();
@@ -239,141 +245,39 @@ impl GestureSignShell {
         let Some(target) = self.state.active_input else {
             return;
         };
-        let is_cmd_text = matches!(
-            target,
-            ActiveTextInput::CmdName
-                | ActiveTextInput::CmdHotKey
-                | ActiveTextInput::CmdLaunchPath
-                | ActiveTextInput::CmdLaunchArgs
-                | ActiveTextInput::CmdScript
-                | ActiveTextInput::CmdScriptArgs
-                | ActiveTextInput::CmdText
-        );
-        let is_app_text = is_cmd_text
-            || matches!(
+        let key = ev.keystroke.key.as_str();
+        if matches!(key, "enter" | "escape") {
+            let save = !matches!(
                 target,
-                ActiveTextInput::AppName | ActiveTextInput::AppMatch | ActiveTextInput::ActionName
+                ActiveTextInput::Search | ActiveTextInput::DraftName | ActiveTextInput::BatchIgnored
             );
-        if matches!(ev.keystroke.key.as_str(), "enter" | "escape") {
-            if target == ActiveTextInput::CmdHotKey && ev.keystroke.key == "enter" {
-                let buf = self.state.cmd_hotkey_buf.clone();
-                self.commit_cmd_text_field(target, buf);
-            }
-            if is_app_text {
-                self.state.active_input = None;
+            if save {
                 self.state.sync_apps();
                 self.state.status_banner = Some("已保存编辑内容".into());
-                cx.notify();
-                return;
             }
-            if ev.keystroke.key == "escape" {
+            if save || key == "escape" {
                 self.state.active_input = None;
                 cx.notify();
-                return;
             }
+            return;
         }
 
-        // Ctrl+V clipboard paste support for all text inputs
-        let pasted_text = if ev.keystroke.modifiers.control && ev.keystroke.key.eq_ignore_ascii_case("v") {
-            cx.read_from_clipboard()
-                .and_then(|item| item.text())
-                .map(|t| t.replace(['\r', '\n'], " ").trim().to_string())
-        } else {
-            None
-        };
-
-        if is_cmd_text {
-            let Some(mut value) = self.read_cmd_text_field(target) else {
-                self.state.active_input = None;
-                return;
-            };
-            let mut changed = false;
-            if let Some(p) = pasted_text {
-                if !p.is_empty() {
-                    value.push_str(&p);
-                    changed = true;
-                }
-            } else if ev.keystroke.key == "backspace" {
-                changed = value.pop().is_some();
-            } else if let Some(ch) = &ev.keystroke.key_char
-                && !ev.keystroke.modifiers.control
-                && !ev.keystroke.modifiers.alt
-                && ch != "\r"
-                && ch != "\n"
+        // Printable characters and IME commits arrive through EntityInputHandler.
+        if key == "backspace" {
+            if let Some(mut value) = self.input_value(target)
+                && value.pop().is_some()
             {
-                value.push_str(ch);
-                changed = true;
+                self.commit_input(target, value, cx);
+                window.notify_text_input_changed(&self.focus_handle);
             }
-            if changed {
-                if target == ActiveTextInput::CmdHotKey {
-                    self.state.cmd_hotkey_buf = value.clone();
-                }
-                self.commit_cmd_text_field(target, value);
-                cx.notify();
+            cx.stop_propagation();
+        } else if ev.keystroke.modifiers.control && key.eq_ignore_ascii_case("v") {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let text = text.replace(['\r', '\n'], " ");
+                gpui::EntityInputHandler::replace_text_in_range(self, None, text.trim(), window, cx);
+                window.notify_text_input_changed(&self.focus_handle);
             }
-            return;
-        }
-
-        let selected_app_idx = self.state.selected_app_idx;
-        let selected_action_idx = self.state.selected_action_idx;
-        let buf: Option<&mut String> = match target {
-            ActiveTextInput::Search => Some(&mut self.state.search_query),
-            ActiveTextInput::DraftName => Some(&mut self.state.draft_name),
-            ActiveTextInput::BatchIgnored => Some(&mut self.state.batch_ignored_input),
-            ActiveTextInput::AppName => self
-                .state
-                .apps
-                .rules
-                .get_mut(selected_app_idx)
-                .map(|r| &mut r.name),
-            ActiveTextInput::AppMatch => self
-                .state
-                .apps
-                .rules
-                .get_mut(selected_app_idx)
-                .map(|r| &mut r.match_string),
-            ActiveTextInput::ActionName => self
-                .state
-                .apps
-                .rules
-                .get_mut(selected_app_idx)
-                .and_then(|r| r.actions.get_mut(selected_action_idx))
-                .map(|a| &mut a.name),
-            _ => None,
-        };
-        let Some(buf) = buf else {
-            self.state.active_input = None;
-            return;
-        };
-        if let Some(p) = pasted_text {
-            if !p.is_empty() {
-                buf.push_str(&p);
-                if is_app_text {
-                    self.state.save_apps_local();
-                }
-                cx.notify();
-            }
-            return;
-        }
-        if ev.keystroke.key == "backspace" {
-            buf.pop();
-            if is_app_text {
-                self.state.save_apps_local();
-            }
-            cx.notify();
-            return;
-        }
-        if let Some(ch) = &ev.keystroke.key_char
-            && !ev.keystroke.modifiers.control
-            && !ev.keystroke.modifiers.alt
-            && ch != "\r"
-            && ch != "\n"
-        {
-            buf.push_str(ch);
-            if is_app_text {
-                self.state.save_apps_local();
-            }
-            cx.notify();
+            cx.stop_propagation();
         }
     }
 }
@@ -400,6 +304,9 @@ fn nav_icon(tab: NavTab) -> IconKind {
 
 impl Render for GestureSignShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.state.composition.as_ref().is_some_and(|c| Some(c.target) != self.state.active_input) {
+            self.state.composition = None;
+        }
         let theme = self.state.theme();
         let xbox_active = self.state.config.xbox_big_screen_mode && is_xbox_fullscreen_active();
 
@@ -552,11 +459,12 @@ impl Render for GestureSignShell {
                             } else {
                                 theme.text
                             })
-                            .child(if self.state.search_query.is_empty() {
-                                "搜索动作、手势或应用规则...".to_string()
-                            } else {
-                                self.state.search_query.clone()
-                            }),
+                            .child(self.state.field_text(
+                                ActiveTextInput::Search,
+                                &self.state.search_query,
+                                "搜索动作、手势或应用规则...",
+                                cx,
+                            )),
                     ),
             );
         if !self.state.search_query.is_empty() {

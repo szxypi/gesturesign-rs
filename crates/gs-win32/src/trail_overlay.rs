@@ -184,14 +184,15 @@ mod win_impl {
 
     impl Drop for OverlaySurface {
         fn drop(&mut self) {
+            // Release the DC's selection before deleting its backing bitmap.
+            if !self.mem_dc.0.is_null() {
+                let _ = unsafe { DeleteDC(self.mem_dc) };
+            }
             if !self.bmp.0.is_null() {
                 let _ = unsafe { DeleteObject(self.bmp.into()) };
             }
             if !self.font.0.is_null() {
                 let _ = unsafe { DeleteObject(self.font.into()) };
-            }
-            if !self.mem_dc.0.is_null() {
-                let _ = unsafe { DeleteDC(self.mem_dc) };
             }
             if !self.hwnd.0.is_null() {
                 let _ = unsafe { DestroyWindow(self.hwnd) };
@@ -278,7 +279,7 @@ mod win_impl {
             let g = ((stroke_argb >> 8) & 0xff) as f32;
             let b = (stroke_argb & 0xff) as f32;
 
-            for pair in points.windows(2) {
+            for pair in points.windows(2).take_while(|_| a > 0.0) {
                 let x0 = (pair[0].x - layout.origin_x) as f32;
                 let y0 = (pair[0].y - layout.origin_y) as f32;
                 let x1 = (pair[1].x - layout.origin_x) as f32;
@@ -478,13 +479,6 @@ mod win_impl {
         if fits && !way_oversized {
             return true;
         }
-        if !s.bmp.0.is_null() {
-            let _ = unsafe { DeleteObject(s.bmp.into()) };
-            s.bmp = HBITMAP::default();
-            s.bits = std::ptr::null_mut();
-            s.prev_w = 0;
-            s.prev_h = 0;
-        }
         let cap_w = bucket_dim(w, MAX_SURFACE_W);
         let cap_h = bucket_dim(h, MAX_SURFACE_H);
         let bmi = BITMAPINFO {
@@ -509,7 +503,16 @@ mod win_impl {
             let _ = unsafe { DeleteObject(bmp.into()) };
             return false;
         }
-        let _ = unsafe { SelectObject(s.mem_dc, bmp.into()) };
+        let previous = unsafe { SelectObject(s.mem_dc, bmp.into()) };
+        if previous.0.is_null() {
+            let _ = unsafe { DeleteObject(bmp.into()) };
+            return false;
+        }
+        if !s.bmp.0.is_null() {
+            let _ = unsafe { DeleteObject(s.bmp.into()) };
+        }
+        s.prev_w = 0;
+        s.prev_h = 0;
         s.bmp = bmp;
         s.bits = raw_ptr.cast::<u32>();
         s.cap_w = cap_w;

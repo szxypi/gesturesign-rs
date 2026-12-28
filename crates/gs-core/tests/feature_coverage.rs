@@ -241,6 +241,15 @@ fn turn_evidence_and_app_rule_variants() {
 
 #[test]
 fn config_piemenu_and_intent_guards() {
+    let mut legacy: AppConfig =
+        serde_json::from_str(r#"{"show_gesture_action_hint":false}"#).unwrap();
+    assert!(legacy.show_mouse_trail);
+    assert!(!legacy.show_gesture_action_hint);
+    legacy.show_mouse_trail = false;
+    legacy.show_gesture_action_hint = true;
+    let saved = serde_json::to_string(&legacy).unwrap();
+    assert_eq!(serde_json::from_str::<AppConfig>(&saved).unwrap(), legacy);
+
     let dir = std::env::temp_dir().join(format!("gs_core_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
 

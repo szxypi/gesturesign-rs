@@ -10,20 +10,42 @@ use gpui::{
 use gs_core::{PieItem, PieItemKind, PieLayout, PieMenu, PieTheme};
 use gs_plugins::{HotKeySettings, PlatformActuator, RunCommandSettings};
 
+/// Keep the editor preview and the global popup's interaction state independent.
+pub(crate) trait PieHost: Sized + 'static {
+    fn hover(&mut self, index: Option<usize>);
+    fn select(&mut self, item: &PieItem, window: &mut Window, cx: &mut Context<Self>);
+}
+
+impl PieHost for GestureSignShell {
+    fn hover(&mut self, index: Option<usize>) {
+        self.state.hovered_pie_wedge = index;
+    }
+
+    fn select(&mut self, item: &PieItem, _: &mut Window, _: &mut Context<Self>) {
+        self.state.status_banner = Some(execute_pie_item(item));
+        self.state.show_pie_overlay = false;
+        self.state.hovered_pie_wedge = None;
+    }
+}
+
+pub(crate) fn pie_size(radius: f32) -> f32 {
+    radius.max(150.0) * 2.0 + 132.0
+}
+
 /// Renders an interactive radial pie menu preview / overlay widget with zero WebView2 overhead.
-pub fn render_pie_widget(
+pub(crate) fn render_pie_widget<T: PieHost>(
     id_prefix: &'static str,
     menu: &PieMenu,
     pie_theme: PieTheme,
     radius: f32,
     hovered_idx: Option<usize>,
     ui_theme: GsTheme,
-    cx: &mut Context<GestureSignShell>,
+    cx: &mut Context<T>,
 ) -> AnyElement {
     let angles = PieLayout::arrange(&menu.items, None);
     let items = menu.items.clone();
     let eff_radius = radius.max(150.0);
-    let size_px = eff_radius * 2.0 + 132.0;
+    let size_px = pie_size(radius);
     let center = size_px * 0.5;
 
     let (ring_bg, accent) = match pie_theme {
@@ -51,7 +73,6 @@ pub fn render_pie_widget(
             spread_radius: px(0.0),
             inset: false,
         }])
-        .on_click(cx.listener(|_, _, _, _| {}))
         .child(
             canvas(
                 move |_bounds, _window, _cx| {},
@@ -135,14 +156,12 @@ pub fn render_pie_widget(
                 .border_color(if active { ui_theme.accent } else { ui_theme.border })
                 .cursor_pointer()
                 .hover(|s| s.border_color(ui_theme.accent))
-                .on_hover(cx.listener(move |this, &is_hov, _, cx| {
-                    this.state.hovered_pie_wedge = if is_hov { Some(idx) } else { None };
+                .on_hover(cx.listener(move |this, &is_hov: &bool, _, cx| {
+                    this.hover(is_hov.then_some(idx));
                     cx.notify();
                 }))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let msg = execute_pie_item(&item_for_click);
-                    this.state.status_banner = Some(msg);
-                    this.state.show_pie_overlay = false;
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select(&item_for_click, window, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }))
@@ -161,20 +180,30 @@ pub fn render_pie_widget(
     container.into_any_element()
 }
 
-fn execute_pie_item(item: &PieItem) -> String {
+pub(crate) fn execute_pie_item(item: &PieItem) -> String {
     let actuator = gs_win32::Win32Actuator;
     let res = match item.kind {
         PieItemKind::Hotkey => {
             let hk = HotKeySettings::parse_shortcut(&item.data);
-            actuator.send_hotkey(&hk)
+            if hk.key_codes.is_empty() {
+                Err("快捷键无效".into())
+            } else {
+                actuator.send_hotkey(&hk)
+            }
         }
         PieItemKind::Command => actuator.run_script(&RunCommandSettings {
             command: item.data.clone(),
             ..RunCommandSettings::default()
         }),
+        // The default browser action stores just the URI scheme in RadialMenus.json.
+        PieItemKind::Uri if matches!(item.data.trim(), "https://" | "http://") => {
+            actuator.open_default_browser()
+        }
         PieItemKind::Uri => actuator.launch_path(&item.data, ""),
         PieItemKind::Macro => actuator.send_text(&item.data),
-        PieItemKind::Submenu | PieItemKind::Redirect => Ok(()),
+        PieItemKind::Submenu if item.children.is_empty() => Err("子菜单没有可用动作".into()),
+        PieItemKind::Submenu => Err("请在独立轮盘中打开子菜单".into()),
+        PieItemKind::Redirect => Err("暂不支持重定向动作".into()),
     };
     match res {
         Ok(()) => format!("已执行轮盘动作「{}」（{}）", item.name, item.data),

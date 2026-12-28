@@ -102,7 +102,7 @@ pub enum HookDecision {
     PassThrough,
     /// Swallow event (`return LRESULT(1)`) without emitting daemon events yet.
     SuppressOnly,
-    /// Capture state became stale or missed UP (UIPI/UAC); reset hook & notify daemon to hide HUD.
+    /// Pass the current event through and cancel the stale capture, including the daemon HUD.
     ResetAndCancel,
     /// Drag threshold exceeded: emit `MouseDown(start)` + `MouseMove(current)` and pass `Move` through.
     StartDrag {
@@ -187,6 +187,7 @@ pub struct MouseHookMachine {
     active_dpi_pct: u16,
     active_injected_source: bool,
     active_desktop_surface: bool,
+    polled_trigger_down: bool,
 }
 
 impl MouseHookMachine {
@@ -200,23 +201,44 @@ impl MouseHookMachine {
             active_dpi_pct: 100,
             active_injected_source: false,
             active_desktop_surface: false,
+            polled_trigger_down: false,
         }
     }
 
     /// Resets any in-flight capture/rocker/wheel state cleanly back to [`Phase::Idle`].
     pub fn reset(&mut self) {
-        self.phase = Phase::Idle;
         self.rocker_left_swallow_up = false;
+        self.end_capture();
+    }
+
+    fn end_capture(&mut self) {
+        self.phase = Phase::Idle;
         self.wheel_accum = 0;
         self.active_dpi_pct = 100;
         self.active_injected_source = false;
         self.active_desktop_surface = false;
+        self.polled_trigger_down = false;
     }
 
     /// Returns `true` when trigger button is currently held in a gesture/pending phase.
     #[must_use]
     pub const fn is_active(&self) -> bool {
         !matches!(self.phase, Phase::Idle)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn needs_left_events(&self) -> bool {
+        self.is_active() || self.rocker_left_swallow_up
+    }
+
+    pub(crate) fn needs_button_poll(&self, now_ms: i64) -> bool {
+        let started_ms = match self.phase {
+            Phase::Idle => return false,
+            Phase::PendingDown { started_ms, .. }
+            | Phase::Dragging { started_ms, .. }
+            | Phase::ComboConsumed { started_ms } => started_ms,
+        };
+        !self.active_injected_source && now_ms.saturating_sub(started_ms) > UIPI_GRACE_MS
     }
 
     fn is_stale_or_released(
@@ -226,11 +248,8 @@ impl MouseHookMachine {
         trigger_physically_down: bool,
         cfg: MouseHookConfig,
     ) -> bool {
-        let elapsed = now_ms.saturating_sub(started_ms);
-        if elapsed > cfg.watchdog_ms {
-            return true;
-        }
-        !self.active_injected_source && !trigger_physically_down && elapsed > UIPI_GRACE_MS
+        now_ms.saturating_sub(started_ms) > cfg.watchdog_ms
+            || (!trigger_physically_down && self.needs_button_poll(now_ms))
     }
 
     /// Advances state machine for `ev` under `cfg` and `target_ignored`.
@@ -250,6 +269,18 @@ impl MouseHookMachine {
             };
         }
 
+        // A new left press supersedes any missed release from an earlier rocker.
+        if matches!(ev, HookInput::LeftDown { .. }) {
+            self.rocker_left_swallow_up = false;
+        }
+        // A swallowed DOWN may never appear in GetAsyncKeyState. During motion only
+        // a sampled down-to-up transition can substitute for a missing hook UP.
+        // The grace period supplies a synthetic true, so exclude it from this check.
+        if let HookInput::Move { now_ms, trigger_physically_down: true, .. } = ev
+            && self.needs_button_poll(now_ms)
+        {
+            self.polled_trigger_down = true;
+        }
         match ev {
             HookInput::TriggerDown {
                 point,
@@ -259,11 +290,16 @@ impl MouseHookMachine {
                 injected_source,
                 desktop_surface,
             } => {
-                if target_ignored || chord_active || self.is_active() {
+                // A second DOWN means the previous UP was missed. Pass the entire new
+                // click through so its UP cannot complete the abandoned gesture.
+                if self.is_active() {
+                    self.reset();
+                    return HookDecision::ResetAndCancel;
+                }
+                if target_ignored || chord_active {
                     return HookDecision::PassThrough;
                 }
                 self.wheel_accum = 0;
-                self.rocker_left_swallow_up = false;
                 self.active_dpi_pct = dpi_scale_pct.clamp(100, 400);
                 self.active_injected_source = injected_source;
                 self.active_desktop_surface = desktop_surface;
@@ -279,36 +315,45 @@ impl MouseHookMachine {
                 trigger_physically_down,
             } => match self.phase {
                 Phase::PendingDown { start, started_ms } => {
-                    if self.is_stale_or_released(started_ms, now_ms, trigger_physically_down, cfg) {
-                        self.reset();
-                        return HookDecision::ResetAndCancel;
-                    }
                     let dx = i64::from(point.x - start.x);
                     let dy = i64::from(point.y - start.y);
                     let logical_thresh = if self.active_desktop_surface {
-                        cfg.drag_threshold_px.clamp(3, 40).max(DESKTOP_DRAG_FLOOR_LOGICAL_PX)
+                        cfg.drag_threshold_px
+                            .clamp(3, 40)
+                            .max(DESKTOP_DRAG_FLOOR_LOGICAL_PX)
                     } else {
                         cfg.drag_threshold_px.clamp(3, 40)
                     };
                     let thresh = scaled_px(logical_thresh, self.active_dpi_pct);
-                    if dx * dx + dy * dy >= thresh * thresh {
-                        self.phase = Phase::Dragging {
-                            started_ms,
-                            last_emitted: point,
-                        };
-                        HookDecision::StartDrag {
-                            start,
-                            current: point,
-                        }
-                    } else {
-                        HookDecision::PassThrough
+                    // A negative key poll during jitter cannot replace the matching UP.
+                    // Keep the pending click until that event or the watchdog timeout.
+                    if dx * dx + dy * dy < thresh * thresh
+                        && now_ms.saturating_sub(started_ms) <= cfg.watchdog_ms
+                    {
+                        return HookDecision::PassThrough;
+                    }
+                    if self.is_stale_or_released(
+                        started_ms, now_ms, trigger_physically_down || !self.polled_trigger_down, cfg,
+                    ) {
+                        self.reset();
+                        return HookDecision::ResetAndCancel;
+                    }
+                    self.phase = Phase::Dragging {
+                        started_ms,
+                        last_emitted: point,
+                    };
+                    HookDecision::StartDrag {
+                        start,
+                        current: point,
                     }
                 }
                 Phase::Dragging {
                     started_ms,
                     last_emitted,
                 } => {
-                    if self.is_stale_or_released(started_ms, now_ms, trigger_physically_down, cfg) {
+                    if self.is_stale_or_released(
+                        started_ms, now_ms, trigger_physically_down || !self.polled_trigger_down, cfg,
+                    ) {
                         self.reset();
                         return HookDecision::ResetAndCancel;
                     }
@@ -337,7 +382,8 @@ impl MouseHookMachine {
             },
             HookInput::TriggerUp { point } => {
                 let phase = self.phase;
-                self.reset();
+                // A rocker can release the trigger before the swallowed left button.
+                self.end_capture();
                 match phase {
                     Phase::Idle => HookDecision::PassThrough,
                     Phase::PendingDown { start, .. } => HookDecision::ReplayClickAndSuppress {
@@ -361,7 +407,7 @@ impl MouseHookMachine {
                 | Phase::ComboConsumed { started_ms } => {
                     if self.is_stale_or_released(started_ms, now_ms, trigger_physically_down, cfg) {
                         self.reset();
-                        return HookDecision::PassThrough;
+                        return HookDecision::ResetAndCancel;
                     }
                     if cfg.rocker_enabled {
                         self.phase = Phase::ComboConsumed { started_ms };
@@ -392,23 +438,20 @@ impl MouseHookMachine {
                 | Phase::ComboConsumed { started_ms } => {
                     if self.is_stale_or_released(started_ms, now_ms, trigger_physically_down, cfg) {
                         self.reset();
-                        return HookDecision::PassThrough;
+                        return HookDecision::ResetAndCancel;
                     }
                     if !cfg.wheel_enabled || delta == 0 {
                         return HookDecision::PassThrough;
                     }
-                    self.phase = Phase::ComboConsumed { started_ms };
                     self.wheel_accum += delta;
-                    if self.wheel_accum >= WHEEL_DETENT {
-                        self.wheel_accum -= WHEEL_DETENT;
-                        HookDecision::TriggerWheelStepAndSuppress { up: true, point }
-                    } else if self.wheel_accum <= -WHEEL_DETENT {
-                        self.wheel_accum += WHEEL_DETENT;
-                        HookDecision::TriggerWheelStepAndSuppress { up: false, point }
-                    } else {
-                        // Swallow micro high-res notch until a full 120 detent accumulates
-                        HookDecision::SuppressOnly
+                    if self.wheel_accum.unsigned_abs() < WHEEL_DETENT as u32 {
+                        // A partial detent consumes only the wheel event, not the click or drag.
+                        return HookDecision::SuppressOnly;
                     }
+                    self.phase = Phase::ComboConsumed { started_ms };
+                    let up = self.wheel_accum > 0;
+                    self.wheel_accum -= if up { WHEEL_DETENT } else { -WHEEL_DETENT };
+                    HookDecision::TriggerWheelStepAndSuppress { up, point }
                 }
                 Phase::Idle => HookDecision::PassThrough,
             },
@@ -419,6 +462,94 @@ impl MouseHookMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_click_survives_noise_and_lost_releases() {
+        let cfg = MouseHookConfig::default();
+        let start = Point2::new(400, 400);
+        let jitter = Point2::new(411, 402);
+        let down = HookInput::TriggerDown {
+            point: start,
+            now_ms: 1000,
+            chord_active: false,
+            dpi_scale_pct: 100,
+            injected_source: false,
+            desktop_surface: true,
+        };
+        let up = HookInput::TriggerUp { point: jitter };
+        let wheel = |delta| HookInput::Wheel {
+            delta,
+            point: start,
+            now_ms: 1010,
+            trigger_physically_down: true,
+        };
+        let mut sm = MouseHookMachine::new();
+        let mut send = |event| sm.handle(event, cfg, false);
+
+        assert_eq!(send(down), HookDecision::SuppressOnly);
+        assert_eq!(
+            send(wheel(120)),
+            HookDecision::TriggerWheelStepAndSuppress {
+                up: true,
+                point: start
+            }
+        );
+        assert_eq!(send(up), HookDecision::SuppressOnly);
+
+        assert_eq!(send(down), HookDecision::SuppressOnly);
+        assert_eq!(
+            send(HookInput::Move {
+                point: jitter,
+                now_ms: 1001 + cfg.watchdog_ms,
+                trigger_physically_down: false,
+            }),
+            HookDecision::ResetAndCancel
+        );
+        assert_eq!(send(up), HookDecision::PassThrough);
+
+        // A transient negative key poll during a small move must not orphan the UP.
+        assert_eq!(send(down), HookDecision::SuppressOnly);
+        let moved = send(HookInput::Move {
+            point: jitter,
+            now_ms: 1100,
+            trigger_physically_down: false,
+        });
+        let after_jitter = send(up);
+
+        // A fraction of a wheel detent has not triggered a command.
+        assert_eq!(send(down), HookDecision::SuppressOnly);
+        assert_eq!(send(wheel(30)), HookDecision::SuppressOnly);
+        let after_wheel = send(up);
+
+        // If the last UP was lost, let Windows receive both halves of the next click.
+        assert_eq!(send(down), HookDecision::SuppressOnly);
+        assert_eq!(
+            send(wheel(120)),
+            HookDecision::TriggerWheelStepAndSuppress {
+                up: true,
+                point: start
+            }
+        );
+        let next_down = send(HookInput::TriggerDown {
+            point: jitter,
+            now_ms: 1200,
+            chord_active: false,
+            dpi_scale_pct: 100,
+            injected_source: false,
+            desktop_surface: true,
+        });
+        let next_up = send(up);
+
+        let replay = HookDecision::ReplayClickAndSuppress {
+            button: MouseButton::Right,
+            point: start,
+        };
+        assert_eq!(moved, HookDecision::PassThrough);
+        assert_eq!(after_jitter, replay);
+        assert_eq!(after_wheel, replay);
+        assert_eq!(next_down, HookDecision::ResetAndCancel);
+        assert_eq!(next_up, HookDecision::PassThrough);
+    }
 
     #[test]
     fn quick_right_click_replays_while_drag_suppresses_context_menu() {
@@ -539,6 +670,77 @@ mod tests {
                 point: Point2::new(260, 200)
             }
         );
+    }
+
+    #[test]
+    fn rocker_release_order_and_stale_drag_recovery() {
+        let cfg = MouseHookConfig::default();
+        let mut sm = MouseHookMachine::new();
+        let point = Point2::new(12, 34);
+        let down = HookInput::TriggerDown {
+            point,
+            now_ms: 100,
+            chord_active: false,
+            dpi_scale_pct: 100,
+            injected_source: false,
+            desktop_surface: false,
+        };
+        let left = HookInput::LeftDown {
+            point,
+            now_ms: 150,
+            trigger_physically_down: true,
+        };
+        let left_up = HookInput::LeftUp(point);
+        let up = HookInput::TriggerUp { point };
+        for releases in [[up, left_up], [left_up, up]] {
+            assert_eq!(sm.handle(down, cfg, false), HookDecision::SuppressOnly);
+            assert!(!sm.needs_button_poll(140));
+            assert!(sm.needs_button_poll(141));
+            assert_eq!(
+                sm.handle(left, cfg, false),
+                HookDecision::TriggerRockerBackAndSuppress { point }
+            );
+            for release in releases {
+                assert!(sm.needs_left_events());
+                assert_eq!(sm.handle(release, cfg, false), HookDecision::SuppressOnly);
+            }
+            assert!(!sm.needs_left_events());
+            assert_eq!(sm.handle(left_up, cfg, false), HookDecision::PassThrough);
+        }
+
+        // A lost left UP must not consume the next ordinary left click.
+        sm.handle(down, cfg, false);
+        sm.handle(left, cfg, false);
+        sm.handle(up, cfg, false);
+        assert_eq!(sm.handle(left, cfg, false), HookDecision::PassThrough);
+        assert_eq!(sm.handle(left_up, cfg, false), HookDecision::PassThrough);
+
+        for event in [
+            HookInput::LeftDown {
+                point,
+                now_ms: 200,
+                trigger_physically_down: false,
+            },
+            HookInput::Wheel {
+                point,
+                delta: 120,
+                now_ms: 200,
+                trigger_physically_down: false,
+            },
+        ] {
+            sm.handle(down, cfg, false);
+            let drag = HookInput::Move {
+                point: Point2::new(90, 34),
+                now_ms: 150,
+                trigger_physically_down: true,
+            };
+            assert!(matches!(
+                sm.handle(drag, cfg, false),
+                HookDecision::StartDrag { .. }
+            ));
+            assert_eq!(sm.handle(event, cfg, false), HookDecision::ResetAndCancel);
+            assert!(!sm.is_active());
+        }
     }
 
     #[test]
@@ -890,5 +1092,33 @@ mod tests {
                 current: Point2::new(425, 400),
             }
         );
+        // A grace-period sample cannot establish that Windows saw the swallowed press.
+        let motion = |x, now_ms, trigger_physically_down| HookInput::Move {
+            point: Point2::new(x, 400),
+            now_ms,
+            trigger_physically_down,
+        };
+        assert!(matches!(
+            sm.handle(motion(480, 2100, false), cfg, false),
+            HookDecision::DragMove { .. }
+        ));
+        let up = HookInput::TriggerUp { point: Point2::new(480, 400) };
+        assert!(matches!(sm.handle(up, cfg, false), HookDecision::FinishDragAndSuppress { .. }));
+
+        let down = HookInput::TriggerDown {
+            point: Point2::new(400, 400),
+            now_ms: 3000,
+            chord_active: false,
+            dpi_scale_pct: 100,
+            injected_source: false,
+            desktop_surface: true,
+        };
+        assert_eq!(sm.handle(down, cfg, false), HookDecision::SuppressOnly);
+        assert!(matches!(
+            sm.handle(motion(460, 3120, false), cfg, false),
+            HookDecision::StartDrag { .. }
+        ));
+        sm.handle(motion(520, 3150, true), cfg, false);
+        assert_eq!(sm.handle(motion(580, 3180, false), cfg, false), HookDecision::ResetAndCancel);
     }
 }

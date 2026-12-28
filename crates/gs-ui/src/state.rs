@@ -132,6 +132,8 @@ pub struct UiState {
     pub hovered_pie_wedge: Option<usize>,
     /// Active text input focus target.
     pub active_input: Option<ActiveTextInput>,
+    /// Uncommitted IME text stays out of application rules and the on-disk configuration.
+    pub composition: Option<Composition>,
     /// Expanded inline gesture picker / mini drawing canvas inside Action Detail.
     pub action_gesture_picker_open: bool,
     /// Filter inside Action Detail gesture picker (`0` = All, `1` = Mouse/Single-stroke, `2` = Multi-finger).
@@ -148,6 +150,13 @@ pub struct UiState {
     pub cmd_hotkey_buf: String,
     /// Window under cursor captured when the active mouse gesture began.
     pub active_mouse_window: Option<gs_core::WindowContext>,
+}
+
+pub struct Composition {
+    pub target: ActiveTextInput,
+    pub value: String,
+    pub marked: std::ops::Range<usize>,
+    pub selection: std::ops::Range<usize>,
 }
 
 /// Identifies which text field receives keyboard typing.
@@ -422,6 +431,7 @@ impl UiState {
             status_banner: None,
             hovered_pie_wedge: None,
             active_input: None,
+            composition: None,
             action_gesture_picker_open: false,
             action_gesture_filter: 1,
             selected_cmd_idx: Some(0),

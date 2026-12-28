@@ -252,24 +252,13 @@ pub fn render(shell: &GestureSignShell, cx: &mut Context<GestureSignShell>) -> A
         let is_confirm_del = state.confirm_delete_app == Some(app_idx);
         let validation_err = UiState::validate_app_match(app);
 
-        let name_display = if app.name.is_empty() {
-            if name_editing { "▏".into() } else { "输入名称...".into() }
-        } else if name_editing {
-            format!("{}▏", app.name)
-        } else {
-            app.name.clone()
-        };
-        let match_display = if app.match_string.is_empty() {
-            if match_editing {
-                "▏".into()
-            } else {
-                "例如: wechat.exe|chrome.exe".into()
-            }
-        } else if match_editing {
-            format!("{}▏", app.match_string)
-        } else {
-            app.match_string.clone()
-        };
+        let name_display = state.field_text(ActiveTextInput::AppName, &app.name, "输入名称...", cx);
+        let match_display = state.field_text(
+            ActiveTextInput::AppMatch,
+            &app.match_string,
+            "例如: wechat.exe|chrome.exe",
+            cx,
+        );
 
         let mut mode_row = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
             div()

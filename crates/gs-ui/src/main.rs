@@ -4,6 +4,7 @@
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 mod pages;
+mod pie_popup;
 mod shell;
 mod state;
 mod theme;
@@ -12,7 +13,7 @@ mod wakeup;
 mod widgets;
 
 use gpui::{
-    App, Bounds, Entity, QuitMode, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions,
+    App, Bounds, Entity, Focusable, QuitMode, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions,
     prelude::*, px, size,
 };
 use gs_core::TipTapContact;
@@ -24,7 +25,8 @@ use gs_win32::{
     update_trail_overlay, window_context_at_point,
 };
 use shell::GestureSignShell;
-use state::{NavTab, UiState};
+use state::UiState;
+use gs_win32::pie::PieTarget;
 use std::sync::Arc;
 use tray::{SystemTrayHandle, TrayCommand};
 use wakeup::EventSignal;
@@ -33,6 +35,7 @@ use wakeup::EventSignal;
 struct WindowState {
     main_window: Option<WindowHandle<GestureSignShell>>,
     opening: bool,
+    opening_pie: bool,
 }
 
 impl gpui::Global for WindowState {}
@@ -102,7 +105,10 @@ fn open_or_activate_main_window(cx: &mut App, shell_entity: &Entity<GestureSignS
             app_id: Some("gesturesign-rs".to_owned()),
             ..Default::default()
         },
-        move |_, _| entity_for_open,
+        move |window, cx| {
+            entity_for_open.read(cx).focus_handle(cx).focus(window, cx);
+            entity_for_open
+        },
     );
 
     cx.spawn(async move |cx| {
@@ -149,28 +155,37 @@ fn parse_trail_argb(hex_str: &str) -> u32 {
     0xDD00_BFFF
 }
 
-fn render_mouse_trail_hud(state: &mut UiState, tail: Option<gs_core::Point2>) {
-    if !state.config.show_gesture_action_hint {
+fn render_mouse_trail_hud(state: &mut UiState, tail: gs_core::Point2) {
+    if !state.config.show_mouse_trail && !state.config.show_gesture_action_hint {
+        hide_trail_overlay();
         return;
     }
     let Some(first_stroke) = state.daemon.capture.strokes.first() else {
+        hide_trail_overlay();
         return;
     };
     let mut pts = first_stroke.clone();
-    if let Some(t) = tail
-        && pts.last().copied() != Some(t)
-    {
-        pts.push(t);
+    if pts.last().copied() != Some(tail) {
+        pts.push(tail);
     }
-    let win = state.active_mouse_window.clone().unwrap_or_default();
-    let label = state
-        .daemon
-        .preview_mouse_gesture(std::slice::from_ref(&pts), &win)
-        .map(|(g, act)| match act {
-            Some(a) => format!("{g} · {a}"),
-            None => g,
-        });
-    let argb = parse_trail_argb(&state.config.visual_feedback_color);
+    let label = if state.config.show_gesture_action_hint {
+        let win = state.active_mouse_window.clone().unwrap_or_default();
+        state.daemon.preview_mouse_gesture(std::slice::from_ref(&pts), &win)
+            .map(|(g, act)| match act {
+                Some(a) => format!("{g} · {a}"),
+                None => g,
+            })
+    } else {
+        None
+    };
+    let argb = if state.config.show_mouse_trail {
+        parse_trail_argb(&state.config.visual_feedback_color)
+    } else if label.is_some() {
+        0
+    } else {
+        hide_trail_overlay();
+        return;
+    };
     update_trail_overlay(&pts, argb, state.config.visual_feedback_width, label.as_deref());
 }
 
@@ -209,7 +224,7 @@ fn flush_moved_batch(
     }
     let (tail, tail_ts) = move_buf[move_buf.len() - 1];
     let hud_interval = monitor_metrics_at(tail.x, tail.y).hud_interval_ms;
-    let should_render = tail_ts - *last_hud_ms >= hud_interval;
+    let should_render = *last_hud_ms < 0 || tail_ts - *last_hud_ms >= hud_interval;
     if should_render {
         *last_hud_ms = tail_ts;
     }
@@ -218,7 +233,7 @@ fn flush_moved_batch(
             shell.state.daemon.capture.push_mouse_point(pt, ts);
         }
         if should_render {
-            render_mouse_trail_hud(&mut shell.state, Some(tail));
+            render_mouse_trail_hud(&mut shell.state, tail);
         }
     });
     move_buf.clear();
@@ -260,7 +275,9 @@ fn handle_raw_input_single(
         match ev {
             RawInputEvent::MouseDown { button, point } => {
                 if button == shell.state.config.mouse_gesture_button {
-                    *last_hud_ms = ts;
+                    // The hook emits down and the first drag sample in the same batch.
+                    // Allow the first segment to paint even if the pointer then stops.
+                    *last_hud_ms = -1;
                     let dpi_pct = monitor_metrics_at(point.x, point.y).dpi_scale_pct;
                     shell.state.active_mouse_window = Some(window_context_at_point(point.x, point.y));
                     shell
@@ -268,15 +285,15 @@ fn handle_raw_input_single(
                         .daemon
                         .capture
                         .begin_mouse_with_dpi(button, point, ts, dpi_pct);
-                    render_mouse_trail_hud(&mut shell.state, None);
+                    hide_trail_overlay();
                 }
             }
             RawInputEvent::MouseMove { point } => {
                 shell.state.daemon.capture.push_mouse_point(point, ts);
                 let hud_interval = monitor_metrics_at(point.x, point.y).hud_interval_ms;
-                if ts - *last_hud_ms >= hud_interval {
+                if *last_hud_ms < 0 || ts - *last_hud_ms >= hud_interval {
                     *last_hud_ms = ts;
-                    render_mouse_trail_hud(&mut shell.state, Some(point));
+                    render_mouse_trail_hud(&mut shell.state, point);
                 }
             }
             RawInputEvent::MouseUp { button, point } => {
@@ -348,7 +365,10 @@ fn handle_raw_input_single(
                 shell.state.daemon.capture.cancel();
             }
             RawInputEvent::GlobalHotkey { .. } => {
-                shell.state.show_pie_overlay = !shell.state.show_pie_overlay;
+                pie_popup::show(shell, PieTarget::capture(), true, cx);
+            }
+            RawInputEvent::HotkeyFailed(message) => {
+                shell.state.status_banner = Some(message);
                 dirty = true;
             }
             RawInputEvent::PointerContacts {
@@ -413,8 +433,7 @@ fn handle_ipc_command(
                 shell.state.daemon.capture.mode = CaptureMode::UserDisabled;
             }
             IpcCommand::ShowPieMenu => {
-                shell.state.show_pie_overlay = true;
-                shell.state.active_tab = NavTab::QuickActions;
+                pie_popup::show(shell, PieTarget::capture(), false, cx);
             }
             IpcCommand::RecoverInput => {
                 reset_mouse_hook_state();
@@ -458,13 +477,10 @@ fn handle_tray_command(
             sync_tray_recognition_check(cx, enabled);
             false
         }
-        TrayCommand::ShowPieMenu => {
+        TrayCommand::ShowPieMenu(target) => {
             shell_entity.update(cx, |shell, cx| {
-                shell.state.show_pie_overlay = true;
-                shell.state.active_tab = NavTab::QuickActions;
-                cx.notify();
+                pie_popup::show(shell, target, false, cx);
             });
-            open_or_activate_main_window(cx, shell_entity);
             false
         }
         TrayCommand::RecoverInput => {

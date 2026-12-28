@@ -224,11 +224,12 @@ pub fn render(shell: &GestureSignShell, cx: &mut Context<GestureSignShell>) -> A
                 }))
                 .text_size(px(theme.body_px()))
                 .text_color(if state.draft_name.is_empty() { theme.muted } else { theme.text })
-                .child(if state.draft_name.is_empty() {
-                    "点击此处输入新手势名称...".to_string()
-                } else {
-                    state.draft_name.clone()
-                }),
+                .child(state.field_text(
+                    ActiveTextInput::DraftName,
+                    &state.draft_name,
+                    "点击此处输入新手势名称...",
+                    cx,
+                )),
         )
         .child(
             div()

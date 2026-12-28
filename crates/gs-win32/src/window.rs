@@ -13,14 +13,12 @@ pub struct HookWindowProbe {
     pub is_shell_surface: bool,
     /// True when the cursor is over the Windows Desktop wallpaper or desktop icons (`Progman`/`WorkerW`).
     pub is_desktop_surface: bool,
+    /// True when the root window's process has a higher integrity level than GestureSign itself.
+    /// Synthetic `SendInput` replay is blocked by UIPI for such windows, so pass them through untouched.
+    pub is_elevated_target: bool,
 }
 
-/// Returns `true` when `(class_name, executable)` belongs to the Windows Desktop (`Progman`/`WorkerW`).
-#[must_use]
-pub fn is_desktop_surface(class_name: &str, executable: &str) -> bool {
-    let is_explorer = executable.is_empty() || executable.eq_ignore_ascii_case("explorer.exe");
-    is_explorer && matches!(class_name, "Progman" | "WorkerW" | "SHELLDLL_DefView")
-}
+pub use gs_core::app::is_desktop_surface;
 
 /// Returns `true` when `(class_name, executable)` belongs to a non-gesture shell overlay:
 /// Taskbar, system tray overflow, classic/Win11 context menus, Start/Search, Widgets, or Lock screen.
@@ -73,7 +71,7 @@ pub fn is_protected_shell_surface(class_name: &str, executable: &str) -> bool {
 pub fn window_context_at_point(x: i32, y: i32) -> WindowContext {
     #[cfg(windows)]
     {
-        win_impl::window_at_point(x, y, true, true)
+        win_impl::window_at_point(x, y)
     }
     #[cfg(not(windows))]
     {
@@ -92,7 +90,7 @@ pub fn window_context_for_hook(
 ) -> HookWindowProbe {
     #[cfg(windows)]
     {
-        win_impl::window_for_hook(x, y, need_title)
+        win_impl::window_for_hook(x, y, need_title, true)
     }
     #[cfg(not(windows))]
     {
@@ -100,6 +98,9 @@ pub fn window_context_for_hook(
         HookWindowProbe::default()
     }
 }
+
+#[cfg(windows)]
+pub(crate) use win_impl::window_for_hook;
 
 /// Resolves the current foreground window context.
 #[must_use]
@@ -114,12 +115,19 @@ pub fn foreground_window_context() -> WindowContext {
     }
 }
 
-/// Brings the root window at screen point `(x, y)` to the foreground (ignoring desktop shells & hung windows).
+/// Focuses the root window at the gesture origin without raising the desktop over applications.
 pub fn focus_root_window_at_point(x: i32, y: i32) {
+    let _ = try_focus_root_window_at_point(x, y);
+}
+
+pub(crate) fn try_focus_root_window_at_point(x: i32, y: i32) -> Result<(), String> {
     #[cfg(windows)]
-    win_impl::focus_at_point(x, y);
+    return win_impl::focus_at_point(x, y);
     #[cfg(not(windows))]
-    let _ = (x, y);
+    {
+        let _ = (x, y);
+        Ok(())
+    }
 }
 
 /// Restores and brings to the foreground an already-open visible top-level window matching `exe_name`.
@@ -150,20 +158,36 @@ pub fn is_xbox_fullscreen_active() -> bool {
     }
 }
 
+/// Returns `true` when the target integrity level exceeds GestureSign's own.
+/// Windows UIPI silently drops `SendInput` events aimed at higher-integrity windows.
+#[cfg(any(windows, test))]
+#[must_use]
+pub(crate) fn is_higher_integrity(own: Option<u32>, target: Option<u32>) -> bool {
+    matches!((own, target), (Some(own), Some(target)) if target > own)
+}
+
 #[cfg(windows)]
 mod win_impl {
-    use super::{HookWindowProbe, is_desktop_surface, is_protected_shell_surface};
-    use crate::display::ensure_thread_per_monitor_dpi;
+    use super::{
+        HookWindowProbe, is_desktop_surface, is_higher_integrity, is_protected_shell_surface,
+    };
+    use crate::display::{ensure_thread_per_monitor_dpi, monotonic_ms};
     use gs_core::WindowContext;
+    use std::cell::RefCell;
     use std::path::Path;
-    use windows::Win32::Foundation::{HWND, LPARAM, MAX_PATH, POINT, RECT};
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, MAX_PATH, POINT, RECT};
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
+    use windows::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+        TOKEN_QUERY, TokenIntegrityLevel,
+    };
     use windows::Win32::System::Threading::{
-        AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor,
@@ -191,16 +215,21 @@ mod win_impl {
         if root.0.is_null() { hwnd } else { root }
     }
 
-    pub fn window_at_point(x: i32, y: i32, need_title: bool, need_class: bool) -> WindowContext {
+    pub fn window_at_point(x: i32, y: i32) -> WindowContext {
         let hwnd = root_hwnd_at_point(x, y);
         if hwnd.0.is_null() {
             foreground_window()
         } else {
-            inspect_hwnd(hwnd, need_title, need_class)
+            inspect_hwnd(hwnd, true, true)
         }
     }
 
-    pub fn window_for_hook(x: i32, y: i32, need_title: bool) -> HookWindowProbe {
+    pub fn window_for_hook(
+        x: i32,
+        y: i32,
+        need_title: bool,
+        need_fullscreen: bool,
+    ) -> HookWindowProbe {
         ensure_thread_per_monitor_dpi();
         let pt = POINT { x, y };
         let hit_hwnd = unsafe { WindowFromPoint(pt) };
@@ -215,7 +244,7 @@ mod win_impl {
         }
         // Always read class_name (local win32k metadata, never blocks on WM_GETTEXT) so
         // Taskbar/popup context menus pass straight through and Desktop applies safe thresholds.
-        let context = inspect_hwnd(hwnd, need_title, true);
+        let context = inspect_hwnd(hwnd, need_title, need_fullscreen);
         let mut is_shell_surface =
             is_protected_shell_surface(&context.class_name, &context.executable);
         if !is_shell_surface && !hit_hwnd.0.is_null() && hit_hwnd != hwnd {
@@ -230,11 +259,15 @@ mod win_impl {
         }
         let is_desktop =
             !is_shell_surface && is_desktop_surface(&context.class_name, &context.executable);
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let is_elevated_target = !is_shell_surface && pid != 0 && process_is_more_privileged(pid);
         HookWindowProbe {
             hwnd: hwnd.0 as isize,
             context,
             is_shell_surface,
             is_desktop_surface: is_desktop,
+            is_elevated_target,
         }
     }
 
@@ -351,24 +384,36 @@ mod win_impl {
         true
     }
 
-    pub fn focus_at_point(x: i32, y: i32) {
+    pub fn focus_at_point(x: i32, y: i32) -> Result<(), String> {
         let hwnd = root_hwnd_at_point(x, y);
         if hwnd.0.is_null() || unsafe { IsHungAppWindow(hwnd) }.as_bool() {
-            return;
+            return Err("无法激活手势起点窗口".into());
         }
         let fg = unsafe { GetForegroundWindow() };
         if hwnd == fg {
-            return;
+            return Ok(());
         }
         let mut class_buf = [0_u16; 96];
         let clen = unsafe { GetClassNameW(hwnd, &mut class_buf) };
         if clen > 0 {
             let cname = String::from_utf16_lossy(&class_buf[..clen as usize]);
-            if is_desktop_surface(&cname, "") || is_protected_shell_surface(&cname, "") {
-                return;
+            if is_protected_shell_surface(&cname, "") {
+                return Err("系统菜单不接收手势快捷键".into());
+            }
+            if is_desktop_surface(&cname, "") {
+                // A suppressed right press does not move keyboard focus to the desktop.
+                // Never call BringWindowToTop on the shell's wallpaper host.
+                let _ = unsafe { SetForegroundWindow(hwnd) };
+                let active = foreground_window();
+                return if is_desktop_surface(&active.class_name, &active.executable) {
+                    Ok(())
+                } else {
+                    Err("无法激活桌面，已取消发送按键".into())
+                };
             }
         }
         bring_hwnd_to_front(hwnd);
+        Ok(())
     }
 
     pub fn check_xbox_shell() -> bool {
@@ -377,12 +422,11 @@ mod win_impl {
         exe.contains("gamebar") || exe.contains("xboxapp") || exe.contains("xboxpcapp")
     }
 
-    fn inspect_hwnd(hwnd: HWND, need_title: bool, need_class: bool) -> WindowContext {
+    fn inspect_hwnd(hwnd: HWND, need_title: bool, need_fullscreen: bool) -> WindowContext {
         if hwnd.0.is_null() {
             return WindowContext::default();
         }
-        let is_hung = unsafe { IsHungAppWindow(hwnd) }.as_bool();
-        let title = if need_title && !is_hung {
+        let title = if need_title && !unsafe { IsHungAppWindow(hwnd) }.as_bool() {
             let mut title_buf = [0_u16; 256];
             let title_len = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
             if title_len > 0 {
@@ -394,36 +438,137 @@ mod win_impl {
             String::new()
         };
 
-        let class_name = if need_class {
-            let mut class_buf = [0_u16; 256];
-            let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
-            if class_len > 0 {
-                String::from_utf16_lossy(&class_buf[..class_len as usize])
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
+        let mut class_buf = [0_u16; 256];
+        let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+        let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
 
         let mut pid: u32 = 0;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         let executable = if pid != 0 {
-            process_name(pid)
+            window_process_name(hwnd, pid)
         } else {
             String::new()
         };
 
-        let is_fullscreen =
-            !is_desktop_surface(&class_name, &executable)
-                && !is_protected_shell_surface(&class_name, &executable)
-                && is_hwnd_fullscreen(hwnd);
+        let is_fullscreen = need_fullscreen
+            && !is_desktop_surface(&class_name, &executable)
+            && !is_protected_shell_surface(&class_name, &executable)
+            && is_hwnd_fullscreen(hwnd);
 
         WindowContext {
             executable,
             class_name,
             title,
             is_fullscreen,
+        }
+    }
+
+    // Only the executable is stable across tab changes, child popups and fullscreen transitions.
+    fn window_process_name(hwnd: HWND, pid: u32) -> String {
+        struct Entry {
+            hwnd: HWND,
+            pid: u32,
+            checked_ms: i64,
+            name: String,
+        }
+        thread_local! {
+            static LAST: RefCell<Option<Entry>> = const { RefCell::new(None) };
+        }
+        let now = monotonic_ms();
+        if let Some(name) = LAST.with_borrow(|entry| {
+            entry
+                .as_ref()
+                .filter(|e| e.hwnd == hwnd && e.pid == pid && now - e.checked_ms <= 250)
+                .map(|e| e.name.clone())
+        }) {
+            return name;
+        }
+        let name = process_name(pid);
+        if !name.is_empty() {
+            LAST.set(Some(Entry {
+                hwnd,
+                pid,
+                checked_ms: now,
+                name: name.clone(),
+            }));
+        }
+        name
+    }
+
+    fn process_is_more_privileged(pid: u32) -> bool {
+        struct Cached {
+            pid: u32,
+            checked_ms: i64,
+            elevated: bool,
+        }
+        thread_local! {
+            static LAST: RefCell<Option<Cached>> = const { RefCell::new(None) };
+        }
+        let now = monotonic_ms();
+        if let Some(elevated) = LAST.with_borrow(|entry| {
+            entry
+                .as_ref()
+                .filter(|e| e.pid == pid && now.saturating_sub(e.checked_ms) <= 250)
+                .map(|e| e.elevated)
+        }) {
+            return elevated;
+        }
+        static OWN_INTEGRITY: OnceLock<Option<u32>> = OnceLock::new();
+        let own = *OWN_INTEGRITY
+            .get_or_init(|| process_integrity_level(unsafe { GetCurrentProcessId() }));
+        let elevated = is_higher_integrity(own, process_integrity_level(pid));
+        LAST.set(Some(Cached {
+            pid,
+            checked_ms: now,
+            elevated,
+        }));
+        elevated
+    }
+
+    fn process_integrity_level(pid: u32) -> Option<u32> {
+        if pid == 0 {
+            return None;
+        }
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut token = HANDLE::default();
+            let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+            let _ = CloseHandle(process);
+            opened.ok()?;
+            let mut needed = 0_u32;
+            let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed);
+            if needed == 0 {
+                let _ = CloseHandle(token);
+                return None;
+            }
+            let mut buffer = vec![0_u64; (needed as usize).div_ceil(size_of::<u64>())];
+            let read = GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                Some(buffer.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            );
+            let _ = CloseHandle(token);
+            read.ok()?;
+            let label = &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
+            let sid = label.Label.Sid;
+            if sid.0.is_null() {
+                return None;
+            }
+            let count_ptr = GetSidSubAuthorityCount(sid);
+            if count_ptr.is_null() {
+                return None;
+            }
+            let count = *count_ptr;
+            if count == 0 {
+                return None;
+            }
+            let rid = GetSidSubAuthority(sid, u32::from(count - 1));
+            if rid.is_null() {
+                return None;
+            }
+            Some(*rid)
         }
     }
 
@@ -508,5 +653,19 @@ mod tests {
         assert!(!is_protected_shell_surface("CabinetWClass", "explorer.exe"));
         assert!(!is_protected_shell_surface("ExploreWClass", "explorer.exe"));
         assert!(!is_protected_shell_surface("Chrome_WidgetWin_1", "chrome.exe"));
+    }
+
+    #[test]
+    fn higher_integrity_targets_pass_through_only_when_strictly_more_privileged() {
+        // Verified integrity RIDs: 0x2000 medium, 0x3000 high (elevated app), 0x1000 low.
+        assert!(is_higher_integrity(Some(0x2000), Some(0x3000)));
+        assert!(!is_higher_integrity(Some(0x2000), Some(0x2000)));
+        assert!(!is_higher_integrity(Some(0x3000), Some(0x2000)));
+        assert!(!is_higher_integrity(Some(0x3000), Some(0x3000)));
+        // Elevated GestureSign can legitimately inject into medium-integrity targets.
+        assert!(!is_higher_integrity(Some(0x3000), Some(0x2000)));
+        // Unknown token read must never drop a normal target.
+        assert!(!is_higher_integrity(None, Some(0x3000)));
+        assert!(!is_higher_integrity(Some(0x2000), None));
     }
 }

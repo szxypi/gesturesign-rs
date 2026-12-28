@@ -7,9 +7,17 @@ use gs_plugins::catalog::{
 use gs_plugins::PluginKind;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use windows::Win32::Foundation::POINT;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender};
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CoUninitialize,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationScrollPattern, UIA_EditControlTypeId,
+    UIA_ScrollPatternId, UIA_ScrollPatternNoScroll,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
@@ -19,7 +27,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowLongW,
+    GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetSystemMetrics,
+    GetWindowLongW, GetWindowThreadProcessId, WindowFromPoint,
     HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed, SM_SWAPBUTTON, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow, WS_EX_TOPMOST,
 };
@@ -55,6 +64,94 @@ fn key_input(vk: u16, up: bool) -> INPUT {
                 dwExtraInfo: GS_SYNTHETIC_EXTRA_INFO,
             },
         },
+    }
+}
+
+pub fn scroll_page_at((x, y): (i32, i32), key: &HotKeySettings) -> Result<(), String> {
+    let point = POINT { x, y };
+    let target = unsafe { GetForegroundWindow() };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(target, Some(&mut pid)) };
+    if pid == 0 || unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) } != target {
+        return Err("手势起点窗口已失去焦点".into());
+    }
+    let hwnd = target.0 as isize;
+    let percent = if key.key_codes == [0x24] { 0.0 } else { 100.0 };
+    let fallback = key.clone();
+    // UI Automation providers can block. All COM objects stay on this worker.
+    std::thread::Builder::new()
+        .name("gs-scroll".into())
+        .spawn(move || {
+            crate::ensure_thread_per_monitor_dpi();
+            let active = || unsafe {
+                GetForegroundWindow().0 as isize == hwnd
+                    && GetAncestor(WindowFromPoint(point), GA_ROOT).0 as isize == hwnd
+            };
+            if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok() {
+                let handled = scroll_region(point, pid, percent, active).is_some();
+                unsafe { CoUninitialize() };
+                if handled {
+                    return;
+                }
+            }
+            if active() {
+                let _ = send_hotkey(&fallback);
+            }
+        })
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+}
+
+fn scroll_region(point: POINT, pid: u32, percent: f64, active: impl Fn() -> bool) -> Option<()> {
+    unsafe {
+        let ui: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()?;
+        // Chrome resolves hits asynchronously. Its first answer can be the previous pane.
+        let _ = ui.ElementFromPoint(point);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        if !active() {
+            return None;
+        }
+        let mut element = ui.ElementFromPoint(point).ok()?;
+        let walker = ui.RawViewWalker().ok()?;
+        // Prefer the innermost scrollable ancestor. Bound calls into the external provider.
+        for _ in 0..48 {
+            if element.CurrentProcessId().ok()? as u32 != pid {
+                return None;
+            }
+            if let Ok(scroll) =
+                element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                && scroll.CurrentVerticallyScrollable().is_ok_and(|v| v.as_bool())
+            {
+                let edit = ui.GetFocusedElement().ok().and_then(|field| {
+                    if field.CurrentControlType().ok()? != UIA_EditControlTypeId
+                        || field.CurrentProcessId().ok()? as u32 != pid
+                    {
+                        return None;
+                    }
+                    Some((field.CurrentBoundingRectangle().ok()?, field))
+                });
+                if !active() {
+                    return None;
+                }
+                scroll.SetScrollPercent(UIA_ScrollPatternNoScroll, percent).ok()?;
+                // Chrome can focus the document when scrolling. Only refocus a stationary
+                // visible edit field, and only if focus went to this scroll target.
+                if let Some((bounds, field)) = edit {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    if let Ok(current) = ui.GetFocusedElement()
+                        && ui.CompareElements(&current, &element).is_ok_and(|v| v.as_bool())
+                        && field.CurrentBoundingRectangle().ok() == Some(bounds)
+                        && field.CurrentIsOffscreen().is_ok_and(|v| !v.as_bool())
+                        && active()
+                    {
+                        let _ = field.SetFocus();
+                    }
+                }
+                return Some(());
+            }
+            element = walker.GetParentElement(&element).ok()?;
+        }
+        None
     }
 }
 

@@ -25,7 +25,7 @@ pub enum TrayCommand {
     /// Toggle gesture recognition pause/resume.
     ToggleRecognition,
     /// Show the native GPUI radial PieMenu.
-    ShowPieMenu,
+    ShowPieMenu(gs_win32::pie::PieTarget),
     /// Recover stuck raw input / mouse hooks.
     RecoverInput,
     /// Quit GestureSign RS completely.
@@ -39,7 +39,7 @@ pub fn parse_tray_menu_command(id: &str) -> Option<TrayCommand> {
     match id {
         "gs-open" => Some(TrayCommand::OpenSettings),
         "gs-toggle" => Some(TrayCommand::ToggleRecognition),
-        "gs-pie" => Some(TrayCommand::ShowPieMenu),
+        "gs-pie" => Some(TrayCommand::ShowPieMenu(Default::default())),
         "gs-recover" => Some(TrayCommand::RecoverInput),
         "gs-quit" => Some(TrayCommand::Quit),
         _ => None,
@@ -72,6 +72,7 @@ mod win_state {
         pub tx: Sender<TrayCommand>,
         pub wake: Arc<dyn Fn() + Send + Sync>,
         pub last_open: Option<Instant>,
+        pub pie_target: gs_win32::pie::PieTarget,
     }
 
     pub(super) struct WindowsTrayState {
@@ -228,14 +229,18 @@ mod win_impl {
             tx,
             wake,
             last_open: None,
+            pie_target: Default::default(),
         });
 
         MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
             let dispatch = {
                 let guard = TRAY_DISPATCH.lock();
                 guard.as_ref().and_then(|st| {
-                    parse_tray_menu_command(ev.id().0.as_str())
-                        .map(|cmd| (cmd, st.tx.clone(), Arc::clone(&st.wake)))
+                    let mut cmd = parse_tray_menu_command(ev.id().0.as_str())?;
+                    if let TrayCommand::ShowPieMenu(target) = &mut cmd {
+                        *target = st.pie_target;
+                    }
+                    Some((cmd, st.tx.clone(), Arc::clone(&st.wake)))
                 })
             };
             if let Some((cmd, sender, wake_cb)) = dispatch
@@ -247,6 +252,14 @@ mod win_impl {
 
         if !HANDLERS_REGISTERED.swap(true, Ordering::AcqRel) {
             TrayIconEvent::set_event_handler(Some(|ev: TrayIconEvent| {
+                // The native context menu takes foreground focus on right-button release.
+                if matches!(ev, TrayIconEvent::Click {
+                    button: MouseButton::Right,
+                    button_state: MouseButtonState::Down,
+                    ..
+                }) && let Some(st) = TRAY_DISPATCH.lock().as_mut() {
+                    st.pie_target = gs_win32::pie::PieTarget::capture();
+                }
                 if matches!(
                     ev,
                     TrayIconEvent::Click {
@@ -319,7 +332,7 @@ mod tests {
     fn tray_menu_command_mapping_and_open_debounce() {
         assert_eq!(parse_tray_menu_command("gs-open"), Some(TrayCommand::OpenSettings));
         assert_eq!(parse_tray_menu_command("gs-toggle"), Some(TrayCommand::ToggleRecognition));
-        assert_eq!(parse_tray_menu_command("gs-pie"), Some(TrayCommand::ShowPieMenu));
+        assert!(matches!(parse_tray_menu_command("gs-pie"), Some(TrayCommand::ShowPieMenu(_))));
         assert_eq!(parse_tray_menu_command("gs-recover"), Some(TrayCommand::RecoverInput));
         assert_eq!(parse_tray_menu_command("gs-quit"), Some(TrayCommand::Quit));
         assert_eq!(parse_tray_menu_command("unknown"), None);

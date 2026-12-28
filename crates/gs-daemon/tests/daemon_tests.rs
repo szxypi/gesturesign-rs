@@ -185,6 +185,7 @@ struct RecordingActuator {
     smart_close_browser_flags: std::sync::Mutex<Vec<bool>>,
     hotkey_count: AtomicUsize,
     hotkeys: std::sync::Mutex<Vec<HotKeySettings>>,
+    page_scrolls: std::sync::Mutex<Vec<((i32, i32), u16)>>,
     focus_points: std::sync::Mutex<Vec<(i32, i32)>>,
     activated_apps: std::sync::Mutex<Vec<(String, String)>>,
 }
@@ -195,6 +196,7 @@ impl Default for RecordingActuator {
             smart_close_browser_flags: std::sync::Mutex::new(Vec::new()),
             hotkey_count: AtomicUsize::new(0),
             hotkeys: std::sync::Mutex::new(Vec::new()),
+            page_scrolls: std::sync::Mutex::new(Vec::new()),
             focus_points: std::sync::Mutex::new(Vec::new()),
             activated_apps: std::sync::Mutex::new(Vec::new()),
         }
@@ -205,6 +207,10 @@ impl PlatformActuator for RecordingActuator {
     fn send_hotkey(&self, hk: &HotKeySettings) -> Result<(), String> {
         self.hotkey_count.fetch_add(1, Ordering::SeqCst);
         self.hotkeys.lock().unwrap().push(hk.clone());
+        Ok(())
+    }
+    fn scroll_page_at(&self, point: (i32, i32), key: &HotKeySettings) -> Result<(), String> {
+        self.page_scrolls.lock().unwrap().push((point, key.key_codes[0]));
         Ok(())
     }
     fn send_text(&self, _: &str) -> Result<(), String> { Ok(()) }
@@ -418,6 +424,28 @@ fn chrome_mouse_gestures_wheel_tab_switch_rocker_and_template_accuracy() {
     let act = RecordingActuator::default();
     let pt = Point2::new(640, 420);
 
+    let scroll = RecordingActuator::default();
+    for (dy, gesture) in [(-30, "上滑"), (30, "下滑")] {
+        let strokes = [vec![pt, Point2::new(641, 420 + dy), Point2::new(641, 420 + 2 * dy)]];
+        let outcome = daemon.process_completed_strokes(&strokes, &chrome, None, 10, &scroll);
+        assert_eq!(outcome.gesture_name.as_deref(), Some(gesture));
+        assert!(outcome.execution.unwrap().errors.is_empty());
+    }
+    assert!(scroll.hotkeys.lock().unwrap().is_empty());
+    let mut custom = daemon.apps.find_action(&chrome, "上滑").unwrap().clone();
+    custom.commands[0].command_settings = r#"{"Control":true,"KeyCode":[36]}"#.into();
+    let ctx = gs_plugins::CommandContext {
+        target_window: chrome.clone(),
+        start_point: (640, 420),
+        is_browser: true,
+    };
+    gs_plugins::execute_command_chain(&custom, &ctx, &scroll);
+    assert!(scroll.hotkeys.lock().unwrap()[0].control);
+    assert_eq!(
+        *scroll.page_scrolls.lock().unwrap(),
+        [((640, 420), 0x24), ((640, 420), 0x23)]
+    );
+
     // Non-Chrome browsers are ignored for strokes, wheel-tab, and rocker-back so native gestures run
     let edge = WindowContext {
         executable: "msedge.exe".into(),
@@ -442,6 +470,21 @@ fn chrome_mouse_gestures_wheel_tab_switch_rocker_and_template_accuracy() {
         desktop_chrome.action_name.as_deref(),
         Some("打开或切换 Chrome 浏览器")
     );
+    let copy = daemon.gestures.gestures().iter().find(|g| g.name == "L形").unwrap()
+        .point_patterns[0].points.clone();
+    let desktop_act = RecordingActuator::default();
+    for class in ["Progman", "WorkerW", "SHELLDLL_DefView"] {
+        let desktop = WindowContext { class_name: class.into(), ..win_desktop.clone() };
+        let preview = daemon.preview_mouse_gesture(&copy, &desktop).unwrap();
+        assert_eq!(preview.1.as_deref(), Some("复制 (Ctrl+C)"));
+        let result = daemon.process_completed_strokes(&copy, &desktop, None, 90, &desktop_act);
+        assert_eq!(result.action_name, preview.1);
+    }
+    let shortcuts = desktop_act.hotkeys.lock().unwrap();
+    assert_eq!(shortcuts.len(), 3);
+    assert!(shortcuts.iter().all(|k| k.control && k.key_codes == [0x43]));
+    let folder = WindowContext { class_name: "CabinetWClass".into(), ..win_desktop };
+    assert_eq!(daemon.apps.find_action(&folder, "L形").unwrap().name, "关闭窗口");
 
     // Chrome wheel up -> Ctrl+Shift+Tab; wheel down -> Ctrl+Tab; 左右滑 -> Win+D; G形 -> Chrome
     assert!(daemon.execute_mouse_wheel_step(true, &chrome, pt, 100, &act).is_some());

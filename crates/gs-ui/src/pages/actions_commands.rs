@@ -355,20 +355,13 @@ fn editable_field(
     label: &str,
     value: &str,
     placeholder: &str,
-    active: bool,
-    theme: GsTheme,
+    target: ActiveTextInput,
+    state: &UiState,
+    cx: &Context<GestureSignShell>,
 ) -> gpui::Stateful<gpui::Div> {
-    let display = if value.is_empty() {
-        if active {
-            "▏".to_string()
-        } else {
-            placeholder.to_string()
-        }
-    } else if active {
-        format!("{value}▏")
-    } else {
-        value.to_string()
-    };
+    let theme = state.theme();
+    let active = state.active_input == Some(target);
+    let display = state.field_text(target, value, placeholder, cx);
     div()
         .id(id)
         .flex_1()
@@ -774,7 +767,6 @@ fn render_step_editor(
     cx: &mut Context<GestureSignShell>,
 ) -> AnyElement {
     let kind = PluginKind::from_class_name(&cmd.plugin_class);
-    let name_active = state.active_input == Some(ActiveTextInput::CmdName);
     let mut body = div()
         .pt(px(8.0))
         .border_t_1()
@@ -788,8 +780,9 @@ fn render_step_editor(
                 "步骤显示名称",
                 &cmd.name,
                 "输入便于识别的步骤名称...",
-                name_active,
-                theme,
+                ActiveTextInput::CmdName,
+                state,
+                cx,
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.active_input = Some(ActiveTextInput::CmdName);
@@ -902,8 +895,9 @@ fn render_step_editor(
                         "组合键表达式（支持 Ctrl+Shift+T / Alt+Left / Home / End / F1-F24）",
                         &hk_display,
                         "例如: Ctrl+Shift+T",
-                        hk_active,
-                        theme,
+                        ActiveTextInput::CmdHotKey,
+                        state,
+                        cx,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.cmd_hotkey_buf = if seed == "None" {
@@ -1036,8 +1030,6 @@ fn render_step_editor(
         }
         PluginKind::LaunchApp | PluginKind::OpenFile => {
             let s: LaunchAppSettings = parse_settings(cmd);
-            let path_active = state.active_input == Some(ActiveTextInput::CmdLaunchPath);
-            let args_active = state.active_input == Some(ActiveTextInput::CmdLaunchArgs);
             let app_presets = ["chrome.exe", "explorer.exe", "notepad.exe", "calc.exe", "wt.exe"];
             let mut preset_row = div().flex().flex_wrap().items_center().gap(px(5.0)).child(
                 div()
@@ -1067,8 +1059,9 @@ fn render_step_editor(
                         "程序路径 / 文件路径 / 网址（支持 Ctrl+V 粘贴）",
                         &s.path,
                         "例如: chrome.exe 或 https://example.com",
-                        path_active,
-                        theme,
+                        ActiveTextInput::CmdLaunchPath,
+                        state,
+                        cx,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.active_input = Some(ActiveTextInput::CmdLaunchPath);
@@ -1081,8 +1074,9 @@ fn render_step_editor(
                         "启动参数（可选）",
                         &s.arguments,
                         "例如: --incognito",
-                        args_active,
-                        theme,
+                        ActiveTextInput::CmdLaunchArgs,
+                        state,
+                        cx,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.active_input = Some(ActiveTextInput::CmdLaunchArgs);
@@ -1121,8 +1115,6 @@ fn render_step_editor(
         }
         PluginKind::RunCommand => {
             let s: RunCommandSettings = parse_settings(cmd);
-            let cmd_active = state.active_input == Some(ActiveTextInput::CmdScript);
-            let args_active = state.active_input == Some(ActiveTextInput::CmdScriptArgs);
             let engines = [
                 ScriptEngine::CommandLine,
                 ScriptEngine::PowerShell,
@@ -1159,8 +1151,9 @@ fn render_step_editor(
                         "命令内容或脚本路径（.ps1 自动使用 -File，否则直接执行）",
                         &s.command,
                         "例如: Get-Date 或 C:\\scripts\\tool.ps1",
-                        cmd_active,
-                        theme,
+                        ActiveTextInput::CmdScript,
+                        state,
+                        cx,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.active_input = Some(ActiveTextInput::CmdScript);
@@ -1173,8 +1166,9 @@ fn render_step_editor(
                         "附加参数（可选）",
                         &s.arguments,
                         "空格分隔的参数...",
-                        args_active,
-                        theme,
+                        ActiveTextInput::CmdScriptArgs,
+                        state,
+                        cx,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.active_input = Some(ActiveTextInput::CmdScriptArgs);
@@ -1334,7 +1328,6 @@ fn render_step_editor(
             );
         }
         PluginKind::SendKeystrokes | PluginKind::Notifier => {
-            let text_active = state.active_input == Some(ActiveTextInput::CmdText);
             let label = if kind == PluginKind::Notifier {
                 "通知提示内容"
             } else {
@@ -1346,8 +1339,9 @@ fn render_step_editor(
                     label,
                     &cmd.command_settings,
                     "点击输入内容...",
-                    text_active,
-                    theme,
+                    ActiveTextInput::CmdText,
+                    state,
+                    cx,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.state.active_input = Some(ActiveTextInput::CmdText);
