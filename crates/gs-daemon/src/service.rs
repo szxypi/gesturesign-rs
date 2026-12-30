@@ -10,7 +10,77 @@ use gs_plugins::{
     CommandContext, ExecutionReport, HotKeySettings, PlatformActuator, VolumeMethod,
     execute_command_chain,
 };
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+
+/// Action bindings for one mouse drag. Rebuild when the target or application rules change.
+pub struct MousePreview {
+    ignored: bool,
+    fullscreen: bool,
+    preferred: HashSet<String>,
+    actions: Vec<(String, String)>,
+}
+
+impl MousePreview {
+    /// Resolve the window once, preserving application priority over global bindings.
+    #[must_use]
+    pub fn new(apps: &ApplicationManager, win: &WindowContext) -> Self {
+        let mut indices = Vec::new();
+        let ignored = apps.resolve_indices_for_window(win, &mut indices).is_some();
+        let mut preferred = HashSet::new();
+        let mut actions = Vec::new();
+        if !ignored {
+            for idx in indices {
+                for action in &apps.rules[idx].actions {
+                    if !action.is_enabled {
+                        continue;
+                    }
+                    if !action.gesture_name.is_empty() {
+                        preferred.insert(action.gesture_name.clone());
+                    }
+                    actions.push((action.gesture_name.clone(), action.name.clone()));
+                }
+            }
+        }
+        Self {
+            ignored,
+            fullscreen: win.is_fullscreen,
+            preferred,
+            actions,
+        }
+    }
+
+    /// Match the current points using live gesture templates and recognition settings.
+    #[must_use]
+    pub fn recognize(
+        &self,
+        gestures: &mut GestureManager,
+        strokes: &[Vec<Point2>],
+        config: &AppConfig,
+        mode: CaptureMode,
+    ) -> Option<(String, Option<String>)> {
+        if self.ignored
+            || mode == CaptureMode::UserDisabled
+            || ((config.ignore_fullscreen || config.ignore_fullscreen_video) && self.fullscreen)
+            || strokes.first().is_none_or(|s| s.len() < 2)
+        {
+            return None;
+        }
+        let ordered = config.is_order_by_location;
+        let name = if self.preferred.is_empty() {
+            gestures
+                .match_capture(strokes, None, ordered, true, 0)
+                .gesture_name?
+        } else {
+            gestures.preview_preferred(strokes, &self.preferred, 68.0, ordered)?
+        };
+        let action = self
+            .actions
+            .iter()
+            .find(|(gesture, _)| gesture.eq_ignore_ascii_case(&name))
+            .map(|(_, action)| action.clone());
+        Some((name, action))
+    }
+}
 
 /// Bounded diagnostic log entry emitted by the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,55 +202,12 @@ impl DaemonState {
         strokes: &[Vec<Point2>],
         win: &WindowContext,
     ) -> Option<(String, Option<String>)> {
-        if self.capture.mode == CaptureMode::UserDisabled
-            || ((self.config.ignore_fullscreen || self.config.ignore_fullscreen_video)
-                && win.is_fullscreen)
-            || strokes.first().is_none_or(|s| s.len() < 2)
-        {
-            return None;
-        }
-        if self
-            .apps
-            .resolve_indices_for_window(win, &mut self.scratch_rule_indices)
-            .is_some()
-        {
-            return None;
-        }
-
-        let mut preferred = std::collections::HashSet::new();
-        for &idx in &self.scratch_rule_indices {
-            for act in &self.apps.rules[idx].actions {
-                if act.is_enabled && !act.gesture_name.is_empty() {
-                    preferred.insert(act.gesture_name.clone());
-                }
-            }
-        }
-        let gest_name = if preferred.is_empty() {
-            let m = self.gestures.match_capture(
-                strokes,
-                None,
-                self.config.is_order_by_location,
-                true,
-                0,
-            );
-            m.gesture_name?
-        } else {
-            self.gestures.preview_preferred(
-                strokes,
-                &preferred,
-                68.0,
-                self.config.is_order_by_location,
-            )?
-        };
-
-        let action_name = self.scratch_rule_indices.iter().find_map(|&idx| {
-            self.apps.rules[idx]
-                .actions
-                .iter()
-                .find(|a| a.is_enabled && a.gesture_name.eq_ignore_ascii_case(&gest_name))
-                .map(|a| a.name.clone())
-        });
-        Some((gest_name, action_name))
+        MousePreview::new(&self.apps, win).recognize(
+            &mut self.gestures,
+            strokes,
+            &self.config,
+            self.capture.mode,
+        )
     }
 
     /// Executes Rocker Back (`Hold Trigger + Left Click` -> `Alt+Left`) unless suppressed/ignored.

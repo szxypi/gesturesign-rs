@@ -1,77 +1,164 @@
-//! Native text service integration for the shell's single-line, append-at-end fields.
+//! Connect the active text field to the selected application, action and command.
 
-use super::{ActiveTextInput as Field, GestureSignShell, UiState};
-use crate::state::Composition;
-use gpui::{
-    AnyElement, Bounds, Context, ElementInputHandler, EntityInputHandler, Pixels, Point,
-    StyledText, UTF16Selection, Window, canvas, div, prelude::*, px, size,
-};
-use std::ops::Range;
+use super::{ActiveTextInput as Field, GestureSignShell};
+use gpui::{AnyElement, App, Context, Div, ElementId, Entity, Focusable, Stateful, Window};
+use gs_widgets::{FieldStyle, TextField, reveal_focus};
 
-// GPUI uses UTF-16 offsets. Snap incomplete surrogate pairs to a character boundary.
-fn byte_index(text: &str, utf16: usize) -> usize {
-    let mut offset = 0;
-    for (index, ch) in text.char_indices() {
-        offset += ch.len_utf16();
-        if offset > utf16 {
-            return index;
+pub(super) struct Editor {
+    fields: Vec<(Field, Entity<TextField>)>,
+}
+
+impl Editor {
+    pub(super) fn new(cx: &mut Context<GestureSignShell>) -> Self {
+        use Field::*;
+        let fields = [
+            Search,
+            DraftName,
+            BatchIgnored,
+            AppName,
+            AppMatch,
+            ActionName,
+            CmdName,
+            CmdHotKey,
+            CmdLaunchPath,
+            CmdLaunchArgs,
+            CmdScript,
+            CmdScriptArgs,
+            CmdText,
+        ];
+
+        Self {
+            fields: fields
+                .into_iter()
+                .map(|f| {
+                    let preserve_lines = matches!(
+                        f,
+                        BatchIgnored | CmdText | CmdScript | CmdScriptArgs | CmdLaunchArgs
+                    );
+                    let input = TextField::new(cx, preserve_lines, move |shell, value, cx| {
+                        if shell.state.active_input == Some(f) {
+                            shell.commit_input(f, value, cx);
+                        }
+                    });
+                    (f, input)
+                })
+                .collect(),
         }
     }
-    text.len()
-}
 
-fn bytes(text: &str, range: Range<usize>) -> Range<usize> {
-    byte_index(text, range.start)..byte_index(text, range.end.max(range.start))
-}
+    fn field(&self, target: Field) -> &Entity<TextField> {
+        &self
+            .fields
+            .iter()
+            .find(|(f, _)| *f == target)
+            .expect("input field")
+            .1
+    }
 
-impl UiState {
-    pub(crate) fn field_text(
-        &self,
-        target: Field,
-        value: &str,
-        placeholder: &str,
-        cx: &Context<GestureSignShell>,
-    ) -> AnyElement {
-        if self.active_input != Some(target) {
-            return (if value.is_empty() { placeholder } else { value })
-                .to_owned()
-                .into_any_element();
-        }
-        let (value, caret) = match &self.composition {
-            Some(c) if c.target == target => {
-                (c.value.as_str(), byte_index(&c.value, c.selection.end))
-            }
-            _ => (value, value.len()),
-        };
-        let text = StyledText::new(format!("{value}▏"));
-        let layout = text.layout().clone();
-        let view = cx.entity();
-        div()
-            .relative()
-            .child(text)
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, cx| {
-                        let origin = layout.position_for_index(caret).unwrap_or(bounds.origin);
-                        let caret_bounds = Bounds::new(origin, size(px(1.), layout.line_height()));
-                        let focus = view.read(cx).focus_handle.clone();
-                        window.handle_input(
-                            &focus,
-                            ElementInputHandler::new(caret_bounds, view),
-                            cx,
-                        );
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
-            .into_any_element()
+    pub(super) fn is_composing(&self, field: Field, cx: &App) -> bool {
+        self.field(field).read(cx).is_composing()
     }
 }
 
 impl GestureSignShell {
-    pub(super) fn input_value(&self, target: Field) -> Option<String> {
+    pub(crate) fn field_text(&self, target: Field, value: &str, placeholder: &str) -> AnyElement {
+        let theme = self.state.theme();
+        let height = if target == Field::ActionName {
+            theme.subhead_px()
+        } else {
+            theme.body_px()
+        };
+        TextField::content(
+            self.editor.field(target),
+            value,
+            placeholder,
+            self.state.active_input == Some(target),
+            FieldStyle {
+                height,
+                text: theme.text,
+                accent: theme.accent,
+                selection: theme.accent_soft,
+            },
+        )
+    }
+
+    pub(crate) fn input_box(
+        &self,
+        id: impl Into<ElementId>,
+        field: Field,
+        label: &str,
+        value: &str,
+        cx: &App,
+    ) -> Stateful<Div> {
+        TextField::input(
+            self.editor.field(field),
+            id,
+            label,
+            value,
+            self.state.theme().accent,
+            cx,
+        )
+    }
+
+    pub(crate) fn focus_input(
+        &mut self,
+        target: Field,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor
+            .field(target)
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        self.sync_input_focus(window, cx);
+        window.on_next_frame(reveal_focus);
+        cx.notify();
+    }
+
+    pub(super) fn sync_input_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let active = self
+            .editor
+            .fields
+            .iter()
+            .find(|(_, field)| field.read(cx).focus_handle(cx).is_focused(window))
+            .map(|(f, _)| *f);
+        if self.state.active_input == active {
+            return;
+        }
+        if let Some(previous) = self.state.active_input {
+            self.editor
+                .field(previous)
+                .update(cx, |input, _| input.blur());
+        }
+        self.state.active_input = active;
+        if let Some(field) = active {
+            if field == Field::CmdHotKey {
+                let shortcut = self
+                    .state
+                    .selected_command_mut()
+                    .map(|cmd| {
+                        gs_plugins::catalog::parse_settings::<gs_plugins::catalog::HotKeySettings>(
+                            cmd,
+                        )
+                        .display()
+                    })
+                    .unwrap_or_default();
+                self.state.cmd_hotkey_buf = if shortcut == "None" {
+                    String::new()
+                } else {
+                    shortcut
+                };
+            }
+
+            let value = self.input_value(field).unwrap_or_default();
+            self.editor
+                .field(field)
+                .update(cx, |input, _| input.begin(value));
+        }
+    }
+
+    fn input_value(&self, target: Field) -> Option<String> {
         let state = &self.state;
         let app = || state.apps.rules.get(state.selected_app_idx);
         Some(match target {
@@ -85,13 +172,20 @@ impl GestureSignShell {
         })
     }
 
-    pub(super) fn commit_input(&mut self, target: Field, value: String, cx: &mut Context<Self>) {
+    fn commit_input(&mut self, target: Field, value: String, cx: &mut Context<Self>) {
+        self.cancel_confirmation();
         let state = &mut self.state;
         match target {
-            Field::Search => state.search_query = value,
+            Field::Search => {
+                state.search_query = value;
+                self.action_scroll.reset();
+                self.gesture_scroll.reset();
+                self.content_scroll.reset();
+            }
             Field::DraftName => state.draft_name = value,
             Field::BatchIgnored => state.batch_ignored_input = value,
             Field::AppName | Field::AppMatch | Field::ActionName => {
+                state.status_banner = None;
                 let Some(app) = state.apps.rules.get_mut(state.selected_app_idx) else {
                     return;
                 };
@@ -116,163 +210,4 @@ impl GestureSignShell {
         }
         cx.notify();
     }
-
-    fn visible_input(&self) -> Option<String> {
-        let target = self.state.active_input?;
-        if let Some(c) = &self.state.composition
-            && c.target == target
-        {
-            return Some(c.value.clone());
-        }
-        self.input_value(target)
-    }
-}
-
-impl Composition {
-    fn replace(
-        target: Field,
-        mut value: String,
-        range: Option<Range<usize>>,
-        text: &str,
-        selection: Option<Range<usize>>,
-    ) -> Self {
-        let replace = range.map_or(value.len()..value.len(), |r| bytes(&value, r));
-        let start = value[..replace.start].encode_utf16().count();
-        let len = text.encode_utf16().count();
-        let selected = selection.unwrap_or(len..len);
-        value.replace_range(replace, text);
-        Self {
-            target,
-            value,
-            marked: start..start + len,
-            selection: start + selected.start.min(len)..start + selected.end.min(len),
-        }
-    }
-}
-
-impl EntityInputHandler for GestureSignShell {
-    fn text_for_range(
-        &mut self,
-        range: Range<usize>,
-        adjusted: &mut Option<Range<usize>>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<String> {
-        let value = self.visible_input()?;
-        let range = bytes(&value, range);
-        let start = value[..range.start].encode_utf16().count();
-        let text = &value[range];
-        *adjusted = Some(start..start + text.encode_utf16().count());
-        Some(text.to_owned())
-    }
-
-    fn selected_text_range(
-        &mut self,
-        _: bool,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<UTF16Selection> {
-        let range = if let Some(c) = &self.state.composition {
-            c.selection.clone()
-        } else {
-            let end = self.visible_input()?.encode_utf16().count();
-            end..end
-        };
-        Some(UTF16Selection {
-            range,
-            reversed: false,
-        })
-    }
-
-    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.state.composition.as_ref().map(|c| c.marked.clone())
-    }
-
-    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(c) = self.state.composition.take()
-            && self.state.active_input == Some(c.target)
-        {
-            self.commit_input(c.target, c.value, cx);
-        }
-    }
-
-    fn replace_text_in_range(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(target) = self.state.active_input else {
-            return;
-        };
-        let Some(value) = self.visible_input() else {
-            return;
-        };
-        let marked = self.state.composition.take().map(|c| c.marked);
-        if range.is_none() && text.is_empty() {
-            // Cancelling preedit leaves the saved value untouched.
-            cx.notify();
-            return;
-        }
-        let result = Composition::replace(target, value, range.or(marked), text, None);
-        self.commit_input(target, result.value, cx);
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        selection: Option<Range<usize>>,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(target) = self.state.active_input else {
-            return;
-        };
-        let Some(value) = self.visible_input() else {
-            return;
-        };
-        let marked = self.state.composition.take().map(|c| c.marked);
-        if !text.is_empty() {
-            self.state.composition = Some(Composition::replace(
-                target,
-                value,
-                range.or(marked),
-                text,
-                selection,
-            ));
-        }
-        cx.notify();
-    }
-
-    fn bounds_for_range(
-        &mut self,
-        _: Range<usize>,
-        caret: Bounds<Pixels>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<Bounds<Pixels>> {
-        Some(caret)
-    }
-
-    fn character_index_for_point(
-        &mut self,
-        _: Point<Pixels>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<usize> {
-        None
-    }
-}
-
-#[test]
-fn ime_replaces_preedit_once_after_non_bmp_text() {
-    let field = Field::ActionName;
-    let first = Composition::replace(field, "动作🖱".into(), None, "n", None);
-    assert_eq!(first.marked, 4..5);
-    let second = Composition::replace(field, first.value, Some(first.marked), "ni", Some(1..1));
-    assert_eq!(second.selection, 5..5);
-    let result = Composition::replace(field, second.value, Some(second.marked), "你", None);
-    assert_eq!(result.value, "动作🖱你");
 }

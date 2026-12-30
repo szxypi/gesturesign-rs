@@ -16,13 +16,47 @@ pub struct HookWindowProbe {
     /// True when the root window's process has a higher integrity level than GestureSign itself.
     /// Synthetic `SendInput` replay is blocked by UIPI for such windows, so pass them through untouched.
     pub is_elevated_target: bool,
-    /// True when the cursor is hidden, clipped, captured by the target thread, or in menu/move-size mode.
+    /// True when the cursor is hidden, clipped, captured, or interacting with a menu or window frame.
     pub app_owns_pointer: bool,
-    /// True when the window covers its monitor without a full caption or resizable frame.
+    /// True for borderless fullscreen, excluding maximized work windows with custom frames.
     pub is_borderless_fullscreen: bool,
 }
 
 pub use gs_core::app::is_desktop_surface;
+
+// Use the root process. Qt, Chromium and GPUI window classes are shared by unrelated apps.
+#[cfg(any(windows, test))]
+pub(crate) fn is_daily_app(executable: &str) -> bool {
+    const PROCESSES: &[&str] = &[
+        "Weixin.exe",
+        "WeChat.exe",
+        "WeChatAppEx.exe",
+        "QQ.exe",
+        "QQNT.exe",
+        "DingTalk.exe",
+        "DingTalkGov.exe",
+        "wps.exe",
+        "et.exe",
+        "wpp.exe",
+        "wpspdf.exe",
+        "ds-note-rs.exe",
+        "navicat.exe",
+        "notepad++.exe",
+        "herdr-app.exe",
+    ];
+    PROCESSES
+        .iter()
+        .any(|name| executable.eq_ignore_ascii_case(name))
+}
+
+#[cfg(any(windows, test))]
+fn is_app_popup_class(class: &str) -> bool {
+    matches!(
+        class,
+        "DingMenuWnd" | "ComboLBox" | "ListBoxX" | "tooltips_class32" | "CToolTipEx"
+    ) || (class.starts_with("Qt")
+        && (class.contains("QWindowPopup") || class.ends_with("QWindowToolSaveBits")))
+}
 
 /// Returns `true` when `(class_name, executable)` belongs to a non-gesture shell overlay:
 /// Taskbar, system tray overflow, classic/Win11 context menus, Start/Search, Widgets, or Lock screen.
@@ -173,7 +207,8 @@ pub(crate) fn is_higher_integrity(own: Option<u32>, target: Option<u32>) -> bool
 #[cfg(windows)]
 mod win_impl {
     use super::{
-        HookWindowProbe, is_desktop_surface, is_higher_integrity, is_protected_shell_surface,
+        HookWindowProbe, is_app_popup_class, is_daily_app, is_desktop_surface, is_higher_integrity,
+        is_protected_shell_surface,
     };
     use crate::display::{ensure_thread_per_monitor_dpi, monotonic_ms};
     use gs_core::WindowContext;
@@ -199,9 +234,10 @@ mod win_impl {
         GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetClipCursor, GetCursorInfo,
         GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindow, GetWindowLongW,
         GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-        IsHungAppWindow, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow, ShowWindow,
-        WS_CAPTION, WS_EX_TOOLWINDOW, WS_THICKFRAME, WindowFromPoint,
+        IsHungAppWindow, IsIconic, IsWindowVisible, IsZoomed, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow,
+        ShowWindow, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
+        WindowFromPoint,
     };
     use windows::core::{BOOL, PWSTR};
 
@@ -254,14 +290,16 @@ mod win_impl {
         let context = inspect_hwnd(hwnd, need_title, need_fullscreen);
         let mut is_shell_surface =
             is_protected_shell_surface(&context.class_name, &context.executable);
-        if !is_shell_surface && !hit_hwnd.0.is_null() && hit_hwnd != hwnd {
+        let daily_app = is_daily_app(&context.executable);
+        let mut app_popup = daily_app && is_app_popup_class(&context.class_name);
+        let hit_child = !hit_hwnd.0.is_null() && hit_hwnd != hwnd;
+        if !is_shell_surface && hit_child {
             let mut hit_cls = [0_u16; 96];
             let len = unsafe { GetClassNameW(hit_hwnd, &mut hit_cls) };
             if len > 0 {
                 let hit_name = String::from_utf16_lossy(&hit_cls[..len as usize]);
-                if is_protected_shell_surface(&hit_name, &context.executable) {
-                    is_shell_surface = true;
-                }
+                is_shell_surface = is_protected_shell_surface(&hit_name, &context.executable);
+                app_popup |= daily_app && is_app_popup_class(&hit_name);
             }
         }
         let is_desktop =
@@ -269,11 +307,27 @@ mod win_impl {
         let mut pid: u32 = 0;
         let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         let is_elevated_target = !is_shell_surface && pid != 0 && process_is_more_privileged(pid);
-        let app_owns_pointer = !is_shell_surface && pointer_owned_by_app(tid);
-        let is_borderless_fullscreen = context.is_fullscreen && {
+        let mut is_borderless_fullscreen = false;
+        if daily_app || context.is_fullscreen {
+            // SAFETY: These calls read scalar metadata from the root HWND and tolerate a closed window.
             let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-            (style & WS_CAPTION.0) != WS_CAPTION.0 && (style & WS_THICKFRAME.0) == 0
-        };
+            let frameless = style & WS_CAPTION.0 != WS_CAPTION.0 && style & WS_THICKFRAME.0 == 0;
+            // Frameless main windows can also use WS_POPUP. Only bypass transient tools.
+            if daily_app && frameless && style & WS_POPUP.0 != 0 {
+                let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+                app_popup |= ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0;
+            }
+            is_borderless_fullscreen = context.is_fullscreen
+                && frameless
+                && !(daily_app && unsafe { IsZoomed(hwnd) }.as_bool());
+        }
+        let mut app_owns_pointer = !is_shell_surface && (app_popup || pointer_owned_by_app(tid));
+        if daily_app && hit_child && !is_shell_surface && !app_owns_pointer {
+            // Embedded views can capture the mouse on a different GUI thread.
+            // SAFETY: The hit HWND came from WindowFromPoint. No output pointer is supplied.
+            let child_tid = unsafe { GetWindowThreadProcessId(hit_hwnd, None) };
+            app_owns_pointer = child_tid != tid && thread_owns_pointer(child_tid);
+        }
         HookWindowProbe {
             hwnd: hwnd.0 as isize,
             context,
@@ -303,20 +357,21 @@ mod win_impl {
                 return true;
             }
         }
-        if tid != 0 {
-            let mut gti = GUITHREADINFO {
-                cbSize: size_of::<GUITHREADINFO>() as u32,
-                ..Default::default()
-            };
-            if unsafe { GetGUIThreadInfo(tid, &mut gti) }.is_ok() {
-                let busy_flags =
-                    GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_INMOVESIZE | GUI_SYSTEMMENUMODE;
-                if !gti.hwndCapture.0.is_null() || (gti.flags & busy_flags).0 != 0 {
-                    return true;
-                }
-            }
+        thread_owns_pointer(tid)
+    }
+
+    fn thread_owns_pointer(tid: u32) -> bool {
+        if tid == 0 {
+            return false;
         }
-        false
+        let mut gti = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let busy = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_INMOVESIZE | GUI_SYSTEMMENUMODE;
+        // SAFETY: gti has the required size and is exclusively borrowed for this call.
+        unsafe { GetGUIThreadInfo(tid, &mut gti) }.is_ok()
+            && (!gti.hwndCapture.0.is_null() || (gti.flags & busy).0 != 0)
     }
 
     fn bring_hwnd_to_front(hwnd: HWND) {
@@ -666,6 +721,27 @@ mod tests {
 
     #[test]
     fn protected_shell_surfaces_spare_desktop_but_keep_explorer_windows() {
+        for popup in [
+            "Qt51511QWindowPopupSaveBits",
+            "Qt6QWindowPopup",
+            "Qt51511QWindowToolSaveBits",
+            "DingMenuWnd",
+            "ComboLBox",
+            "ListBoxX",
+        ] {
+            assert!(is_app_popup_class(popup), "{popup}");
+        }
+        for main in [
+            "Qt51514QWindowIcon",
+            "Chrome_WidgetWin_1",
+            "StandardFrame_DingTalkGov",
+            "Zed::Window",
+            "Notepad++",
+            "Scintilla",
+        ] {
+            assert!(!is_app_popup_class(main), "{main}");
+        }
+
         // Windows Desktop (`Progman`/`WorkerW`) supports gestures while remaining flagged as desktop surface
         assert!(is_desktop_surface("Progman", "explorer.exe"));
         assert!(is_desktop_surface("WorkerW", "explorer.exe"));

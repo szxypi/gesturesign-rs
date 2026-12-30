@@ -1,8 +1,8 @@
-//! Modular GPUI control panel pages (`<= 400` LOC each).
+//! Modular GPUI control panel pages.
 
 pub mod about;
 pub mod actions;
-mod actions_commands;
+pub(crate) mod actions_commands;
 mod actions_detail;
 pub mod common;
 pub mod gestures;

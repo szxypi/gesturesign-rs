@@ -6,7 +6,7 @@ use gs_core::{
     GestureManager, IntentFrame, IntentLabel, IntentModel, IntentPoint, IntentSample, MatchUsing,
     Point2, PointPattern, RadialMenuStore,
 };
-use gs_daemon::DaemonState;
+use gs_daemon::{DaemonState, service::MousePreview};
 use gs_i18n::{LocaleInfo, Translator};
 use gs_plugins::PluginKind;
 use gs_win32::{IpcCommand, send_ipc_command, set_mouse_hook_runtime};
@@ -98,6 +98,7 @@ pub struct UiState {
     pub daemon: DaemonState,
     /// Active navigation tab.
     pub active_tab: NavTab,
+    pub system_dark: bool,
     /// Global search query across actions, gestures, and settings.
     pub search_query: String,
     /// Selected application rule index on Actions page.
@@ -112,6 +113,8 @@ pub struct UiState {
     pub selected_menu_idx: usize,
     /// Interactive drawing pad strokes (multi-stage supported).
     pub pad_strokes: Vec<Vec<Point2>>,
+    /// The last calibration trace never becomes part of a gesture template.
+    pub intent_stroke: Vec<Point2>,
     /// Active stroke currently being dragged with pointer.
     pub active_pad_stroke: Vec<Point2>,
     /// Last painted `(origin_x, origin_y, width, height)` of the interactive pad in window px.
@@ -132,8 +135,6 @@ pub struct UiState {
     pub hovered_pie_wedge: Option<usize>,
     /// Active text input focus target.
     pub active_input: Option<ActiveTextInput>,
-    /// Uncommitted IME text stays out of application rules and the on-disk configuration.
-    pub composition: Option<Composition>,
     /// Expanded inline gesture picker / mini drawing canvas inside Action Detail.
     pub action_gesture_picker_open: bool,
     /// Filter inside Action Detail gesture picker (`0` = All, `1` = Mouse/Single-stroke, `2` = Multi-finger).
@@ -142,21 +143,12 @@ pub struct UiState {
     pub selected_cmd_idx: Option<usize>,
     /// Whether the grouped "Add Command" catalog drawer is expanded.
     pub cmd_picker_open: bool,
-    /// Two-click inline delete confirmation target for User app rules.
-    pub confirm_delete_app: Option<usize>,
-    /// Two-click inline delete confirmation flag for the selected action.
-    pub confirm_delete_action: bool,
     /// Scratch shortcut string while editing a HotKey command step.
     pub cmd_hotkey_buf: String,
     /// Window under cursor captured when the active mouse gesture began.
     pub active_mouse_window: Option<gs_core::WindowContext>,
-}
-
-pub struct Composition {
-    pub target: ActiveTextInput,
-    pub value: String,
-    pub marked: std::ops::Range<usize>,
-    pub selection: std::ops::Range<usize>,
+    /// Resolved lazily for the first visible hint of the drag.
+    pub mouse_preview: Option<MousePreview>,
 }
 
 /// Identifies which text field receives keyboard typing.
@@ -423,6 +415,7 @@ impl UiState {
             available_locales,
             daemon,
             active_tab: NavTab::Actions,
+            system_dark: false,
             search_query: String::new(),
             selected_app_idx: 0,
             selected_action_idx: 0,
@@ -430,6 +423,7 @@ impl UiState {
             selected_gesture_idx: 0,
             selected_menu_idx: 0,
             pad_strokes: Vec::new(),
+            intent_stroke: Vec::new(),
             active_pad_stroke: Vec::new(),
             pad_bounds: Arc::new(Mutex::new((0.0, 0.0, 310.0, 220.0))),
             pad_preview_match: None,
@@ -440,15 +434,13 @@ impl UiState {
             status_banner: None,
             hovered_pie_wedge: None,
             active_input: None,
-            composition: None,
             action_gesture_picker_open: false,
             action_gesture_filter: 1,
-            selected_cmd_idx: Some(0),
+            selected_cmd_idx: None,
             cmd_picker_open: false,
-            confirm_delete_app: None,
-            confirm_delete_action: false,
             cmd_hotkey_buf: String::new(),
             active_mouse_window: None,
+            mouse_preview: None,
         }
     }
 
@@ -456,7 +448,11 @@ impl UiState {
     #[must_use]
     pub fn theme(&self) -> GsTheme {
         GsTheme::from_mode(
-            self.config.theme_mode,
+            if self.system_dark && self.config.theme_mode == gs_core::ThemeMode::System {
+                gs_core::ThemeMode::Dark
+            } else {
+                self.config.theme_mode
+            },
             self.translator.is_rtl(),
             self.config.accessibility_large_controls,
         )
@@ -483,37 +479,49 @@ impl UiState {
         let _ = send_ipc_command(&IpcCommand::LoadGestures);
     }
 
-    /// Saves `Actions.gsa` and updates local daemon + hook runtime without IPC broadcast.
-    pub fn save_apps_local(&mut self) {
+    /// Updates the local runtime and reports whether the change reached Actions.gsa.
+    pub fn save_apps_local(&mut self) -> bool {
         self.data_dir = AppConfig::resolve_data_dir(self.config.data_location);
-        if let Ok(act_json) = self.apps.to_json_string() {
-            let _ = std::fs::create_dir_all(&self.data_dir);
-            let _ = std::fs::write(self.data_dir.join("Actions.gsa"), act_json);
-        }
+        let saved = self.apps.to_json_string().is_ok_and(|json| {
+            std::fs::create_dir_all(&self.data_dir)
+                .and_then(|()| std::fs::write(self.data_dir.join("Actions.gsa"), json))
+                .is_ok()
+        });
+        self.refresh_app_rules();
+        saved
+    }
+
+    /// Wheel and rocker events may still need the captured window after cancellation.
+    pub fn cancel_mouse_capture(&mut self) {
+        self.mouse_preview = None;
+        self.daemon.capture.cancel();
+    }
+
+    fn refresh_app_rules(&mut self) {
+        self.mouse_preview = None;
         self.daemon.apps = self.apps.clone();
         set_mouse_hook_runtime(&self.config, &self.apps);
     }
 
     /// Saves only `Actions.gsa` and syncs application rules to daemon.
-    pub fn sync_apps(&mut self) {
-        self.save_apps_local();
-        let _ = send_ipc_command(&IpcCommand::LoadApplications);
+    pub fn sync_apps(&mut self) -> bool {
+        let saved = self.save_apps_local();
+        if saved {
+            let _ = send_ipc_command(&IpcCommand::LoadApplications);
+        } else {
+            self.status_banner = Some("无法保存应用规则。请检查配置目录的写入权限后重试。".into());
+        }
+        saved
     }
 
     /// Switches selected app rule and clears transient editing/confirmation state.
     pub fn select_app(&mut self, idx: usize) {
+        self.status_banner = None;
         self.selected_app_idx = idx;
         self.selected_action_idx = 0;
-        self.selected_cmd_idx = self
-            .apps
-            .rules
-            .get(idx)
-            .and_then(|r| r.actions.first())
-            .and_then(|a| (!a.commands.is_empty()).then_some(0));
+        self.selected_cmd_idx = None;
         self.action_gesture_picker_open = false;
         self.cmd_picker_open = false;
-        self.confirm_delete_app = None;
-        self.confirm_delete_action = false;
         self.pad_strokes.clear();
         self.active_pad_stroke.clear();
         self.pad_preview_match = None;
@@ -527,15 +535,9 @@ impl UiState {
     /// Switches selected action within the current app and clears transient editing state.
     pub fn select_action(&mut self, action_idx: usize) {
         self.selected_action_idx = action_idx;
-        self.selected_cmd_idx = self
-            .apps
-            .rules
-            .get(self.selected_app_idx)
-            .and_then(|r| r.actions.get(action_idx))
-            .and_then(|a| (!a.commands.is_empty()).then_some(0));
+        self.selected_cmd_idx = None;
         self.action_gesture_picker_open = false;
         self.cmd_picker_open = false;
-        self.confirm_delete_action = false;
         self.pad_strokes.clear();
         self.active_pad_stroke.clear();
         self.pad_preview_match = None;
@@ -626,8 +628,17 @@ impl UiState {
 
     /// Returns a validation error message if a User app rule's match pattern is empty or invalid regex.
     #[must_use]
-    pub fn validate_app_match(rule: &AppRule) -> Option<String> {
-        rule.validate_match_pattern()
+    pub fn validate_app_match(rule: &AppRule) -> Option<&'static str> {
+        if rule.match_using == MatchUsing::All {
+            return None;
+        }
+        rule.validate_match_pattern().map(|_| {
+            if rule.match_string.trim().is_empty() {
+                "请填写匹配目标，例如进程名或窗口标题。"
+            } else {
+                "正则表达式无效。请检查括号和转义符，或关闭“正则匹配”。"
+            }
+        })
     }
 
     /// Creates a new action in the currently selected app using an unbound mouse gesture.
@@ -660,14 +671,13 @@ impl UiState {
         self.selected_cmd_idx = Some(0);
         self.action_gesture_picker_open = true;
         self.cmd_picker_open = false;
-        self.confirm_delete_action = false;
         self.pad_strokes.clear();
         self.active_pad_stroke.clear();
         self.pad_preview_match = None;
         self.draft_name.clear();
         self.cmd_hotkey_buf.clear();
         self.sync_apps();
-        self.status_banner = Some("已新建动作（已自动避开已占用手势），请在右侧编辑名称、手势和命令".into());
+        self.status_banner = Some("已新建动作。请确认名称、手势和执行命令。".into());
         true
     }
 
@@ -692,7 +702,6 @@ impl UiState {
             .actions
             .get(new_idx)
             .and_then(|a| (!a.commands.is_empty()).then_some(0));
-        self.confirm_delete_action = false;
         self.action_gesture_picker_open = true;
         self.sync_apps();
         self.status_banner = Some("已复制动作，请确认或更换绑定的手势".into());
@@ -718,7 +727,6 @@ impl UiState {
             app.actions.swap(idx, idx + 1);
             self.selected_action_idx = idx + 1;
         }
-        self.confirm_delete_action = false;
         self.sync_apps();
         true
     }
@@ -732,22 +740,10 @@ impl UiState {
             return false;
         }
         let removed_name = app.actions.remove(self.selected_action_idx).name;
-        if app.actions.is_empty() {
-            self.selected_action_idx = 0;
-            self.selected_cmd_idx = None;
-        } else if self.selected_action_idx >= app.actions.len() {
-            self.selected_action_idx = app.actions.len() - 1;
-            self.selected_cmd_idx = app.actions[self.selected_action_idx]
-                .commands
-                .first()
-                .map(|_| 0);
-        } else {
-            self.selected_cmd_idx = app.actions[self.selected_action_idx]
-                .commands
-                .first()
-                .map(|_| 0);
-        }
-        self.confirm_delete_action = false;
+        self.selected_action_idx = self
+            .selected_action_idx
+            .min(app.actions.len().saturating_sub(1));
+        self.selected_cmd_idx = None;
         self.action_gesture_picker_open = false;
         self.cmd_picker_open = false;
         self.active_input = None;
@@ -792,9 +788,9 @@ impl UiState {
             actions: Vec::new(),
         });
         self.select_app(idx);
-        self.active_input = Some(ActiveTextInput::AppMatch);
         self.sync_apps();
-        self.status_banner = Some("已新增应用规则（可直接在上方编辑名称、匹配进程、规则模式或删除）".into());
+        self.status_banner =
+            Some("已新增应用规则。请填写目标应用的进程名，或更改匹配方式。".into());
         idx
     }
 
@@ -815,17 +811,23 @@ impl UiState {
         } else if self.selected_app_idx > idx {
             self.selected_app_idx -= 1;
         }
-        self.selected_action_idx = 0;
-        self.selected_cmd_idx = self
+        if self
             .apps
             .rules
             .get(self.selected_app_idx)
-            .and_then(|r| r.actions.first())
-            .and_then(|a| (!a.commands.is_empty()).then_some(0));
+            .is_some_and(|r| r.kind == AppTargetKind::Ignored)
+        {
+            self.selected_app_idx = self
+                .apps
+                .rules
+                .iter()
+                .position(|r| r.kind == AppTargetKind::Global)
+                .unwrap_or(0);
+        }
+        self.selected_action_idx = 0;
+        self.selected_cmd_idx = None;
         self.action_gesture_picker_open = false;
         self.cmd_picker_open = false;
-        self.confirm_delete_app = None;
-        self.confirm_delete_action = false;
         if self.active_input != Some(ActiveTextInput::Search) {
             self.active_input = None;
         }
@@ -879,7 +881,15 @@ impl UiState {
             return None;
         }
         let name = if self.draft_name.trim().is_empty() {
-            format!("自定义手势_{}", self.gestures.gestures().len() + 1)
+            let gestures = self.gestures.gestures();
+            let mut index = gestures.len() + 1;
+            loop {
+                let candidate = format!("自定义手势_{index}");
+                if !gestures.iter().any(|g| g.name == candidate) {
+                    break candidate;
+                }
+                index += 1;
+            }
         } else {
             self.draft_name.trim().to_string()
         };
@@ -965,9 +975,12 @@ impl UiState {
                         prediction: None,
                         blocked: false,
                     });
-                    self.pad_strokes = vec![stroke];
+                    self.intent_stroke = stroke;
                     let label_zh = if label == IntentLabel::Scroll { "滚动" } else { "手势" };
-                    self.status_banner = Some(format!("已录制实时{label_zh}样本"));
+                    self.status_banner = Some(format!("已录制{label_zh}样本"));
+                } else {
+                    self.status_banner =
+                        Some("轨迹太短。请按住鼠标左键，拖动一段距离后松开。".into());
                 }
             }
         }
@@ -990,11 +1003,24 @@ impl UiState {
             && let Ok(am) = ApplicationManager::load_from_file(&ap)
         {
             self.apps = am;
+            if self
+                .apps
+                .rules
+                .get(self.selected_app_idx)
+                .is_none_or(|r| r.kind == AppTargetKind::Ignored)
+            {
+                self.select_app(
+                    self.apps
+                        .rules
+                        .iter()
+                        .position(|r| r.kind != AppTargetKind::Ignored)
+                        .unwrap_or(0),
+                );
+            }
         }
         self.daemon.apply_config(self.config.clone());
         self.daemon.gestures = self.gestures.clone();
-        self.daemon.apps = self.apps.clone();
-        set_mouse_hook_runtime(&self.config, &self.apps);
+        self.refresh_app_rules();
     }
 
     /// Switches active language and rebuilds [`Translator`].
@@ -1009,6 +1035,52 @@ impl UiState {
 mod tests {
     use super::*;
     use gs_core::ThemeMode;
+
+    #[test]
+    fn mouse_preview_refreshes_bindings_during_a_drag() {
+        let mut state = UiState::load();
+        let window = gs_core::WindowContext {
+            executable: "chrome.exe".into(),
+            ..Default::default()
+        };
+        let points = state
+            .gestures
+            .gestures()
+            .iter()
+            .find(|g| g.name == "L形")
+            .unwrap()
+            .point_patterns[0]
+            .points
+            .clone();
+        let preview_action = |state: &mut UiState| {
+            let daemon = &mut state.daemon;
+            state
+                .mouse_preview
+                .get_or_insert_with(|| MousePreview::new(&daemon.apps, &window))
+                .recognize(
+                    &mut daemon.gestures,
+                    &points,
+                    &daemon.config,
+                    daemon.capture.mode,
+                )
+                .and_then(|(_, action)| action)
+        };
+        assert_eq!(
+            preview_action(&mut state).as_deref(),
+            Some("关闭当前标签页")
+        );
+        let chrome = state
+            .apps
+            .rules
+            .iter_mut()
+            .find(|r| r.kind == AppTargetKind::User && r.matches_window(&window))
+            .unwrap();
+        chrome.is_enabled = false;
+        state.refresh_app_rules();
+        assert_eq!(preview_action(&mut state).as_deref(), Some("复制 (Ctrl+C)"));
+        state.cancel_mouse_capture();
+        assert!(state.mouse_preview.is_none());
+    }
 
     #[test]
     fn ui_state_defaults_theme_and_empty_pad_guard() {
@@ -1084,9 +1156,13 @@ mod tests {
         assert_eq!(state.window_to_pad_point(200.0, 900.0), Point2::new(0, 220));
 
         // Intent Scroll trace completion through unified finish_active_pad_stroke
+        let draft = vec![vec![Point2::new(20, 15), Point2::new(30, 15)]];
+        state.pad_strokes = draft.clone();
         state.pad_mode = PadMode::IntentScroll;
         state.active_pad_stroke = (0..8).map(|i| Point2::new(50, i * 20)).collect();
         state.finish_active_pad_stroke();
+        assert_eq!(state.intent_stroke.len(), 8);
+        assert_eq!(state.pad_strokes, draft);
         assert_eq!(state.intent_samples.len(), 1);
         assert_eq!(state.intent_samples[0].label, IntentLabel::Scroll);
     }
@@ -1095,7 +1171,7 @@ mod tests {
     fn ignored_presets_and_batch_process_disabling() {
         use crate::pages::ignored_presets::{
             PRESET_GROUPS, add_ignored_batch, add_ignored_from_input, parse_process_list,
-            preset_group_stats, remove_paused_ignored, set_ignored_enabled,
+            preset_group_stats, remove_ignored, set_ignored_enabled,
         };
         use gs_core::{ApplicationManager, WindowContext};
 
@@ -1143,7 +1219,21 @@ mod tests {
             executable: "notepad++.exe".into(),
             ..Default::default()
         }));
-        assert_eq!(remove_paused_ignored(&mut apps), office.processes.len());
+        let mut selected = apps.rules.len();
+        let mut user = apps.rules[selected - 1].clone();
+        user.kind = AppTargetKind::User;
+        user.name = "选中的应用".into();
+        apps.rules.push(user);
+        assert_eq!(
+            remove_ignored(&mut apps, &mut selected, None),
+            office.processes.len()
+        );
+        assert_eq!(apps.rules[selected].name, "选中的应用");
+        let preceding = selected - 1;
+        assert_eq!(remove_ignored(&mut apps, &mut selected, Some(preceding)), 1);
+        assert_eq!(apps.rules[selected].name, "选中的应用");
+        let protected = selected;
+        assert_eq!(remove_ignored(&mut apps, &mut selected, Some(protected)), 0);
         assert_eq!(preset_group_stats(&apps, office), (0, 0));
     }
 
@@ -1263,6 +1353,17 @@ mod tests {
                 .any(|g| g.name == "手势_动作测试")
         );
 
+        // A gap in automatic names must not overwrite a later template.
+        let mut existing = state.gestures.gestures()[0].clone();
+        let suffix = state.gestures.gestures().len() + 2;
+        existing.name = format!("自定义手势_{suffix}");
+        state.gestures.upsert_gesture(existing);
+        let count = state.gestures.gestures().len();
+        state.pad_strokes = vec![vec![Point2::new(0, 0), Point2::new(20, 20)]];
+        let generated = state.save_pad_as_gesture().expect("saved template");
+        assert_ne!(generated, format!("自定义手势_{suffix}"));
+        assert_eq!(state.gestures.gestures().len(), count + 1);
+
         // Deleting the added User app removes it cleanly & clamps selected_app_idx
         assert!(state.delete_app_rule(added_idx));
         assert_eq!(state.apps.rules.len(), initial_len);
@@ -1280,7 +1381,9 @@ mod tests {
 
         state.apps.rules[app_idx].match_string = "[invalid".into();
         state.apps.rules[app_idx].is_regex = true;
-        assert!(UiState::validate_app_match(&state.apps.rules[app_idx]).is_some());
+        let warning = UiState::validate_app_match(&state.apps.rules[app_idx]).unwrap();
+        assert!(warning.contains("关闭“正则匹配”"));
+        assert!(!warning.contains("regex parse error"));
 
         state.apps.rules[app_idx].match_string = r"chrome\.exe".into();
         assert!(UiState::validate_app_match(&state.apps.rules[app_idx]).is_none());
@@ -1302,6 +1405,25 @@ mod tests {
 
         // Global override detection on User app
         assert!(state.global_override_name(app_idx, "L形").is_some());
+
+        // Legacy commands store the target itself instead of a JSON object.
+        let mut command = state.apps.rules[app_idx].actions[0].commands[0].clone();
+        command.command_settings = r"C:\Program Files\Example\app.exe".into();
+        assert_eq!(
+            crate::pages::actions_commands::launch_settings(&command).path,
+            command.command_settings
+        );
+        command.command_settings = "echo test".into();
+        assert_eq!(
+            crate::pages::actions_commands::script_settings(&command).command,
+            "echo test"
+        );
+        command.command_settings = r#"{"Path":"example.exe","Arguments":"--open"}"#.into();
+        let launch = crate::pages::actions_commands::launch_settings(&command);
+        assert_eq!(
+            (launch.path.as_str(), launch.arguments.as_str()),
+            ("example.exe", "--open")
+        );
 
         // Reorder & safe delete
         state.selected_action_idx = 1;

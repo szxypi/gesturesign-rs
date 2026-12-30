@@ -2,19 +2,16 @@
 
 use crate::gesture_io::{parse_gest_json, serialize_gest_json};
 use crate::gesture_matcher::{
-    MatchScratch, axis_retrace, has_comparable_shape_extents, has_lost_retrace, match_at_level,
-    match_at_level_scratch,
+    MatchMode, MatchScratch, axis_retrace, check_stroke_pairs, has_lost_retrace, match_at_level,
+    preview_at_level, sort_strokes,
 };
-use crate::point_pattern::{
-    Point2, compute_angular_margins, score_angular_slices,
-};
-use crate::template_bank::MatchWorkspace;
+use crate::point_pattern::{Point2, compute_angular_margins};
 use crate::turn_evidence::TemplateTurnEvidence;
 use std::collections::HashSet;
 use std::f64::consts::PI;
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 /// Probability threshold (`0..=100`) above which a gesture candidate matches.
 pub const PROBABILITY_THRESHOLD: f64 = 80.0;
@@ -36,28 +33,29 @@ where
     indices
 }
 
-/// Precomputed angular margins & original point lengths for one [`PointPattern`] orientation.
-#[derive(Debug, Clone)]
+/// Angular margins in input order, plus a permutation for position-based matching.
+#[derive(Debug)]
 pub(crate) struct CachedPatternMargins {
     pub margins: Vec<Vec<f64>>,
-    pub lens: Vec<usize>,
-}
-
-#[derive(Debug, Clone)]
-struct FingerprintedMargins {
-    fingerprint: u64,
-    data: Arc<CachedPatternMargins>,
+    pub order: Vec<usize>,
 }
 
 /// One stage of a multi-stage gesture pattern containing 1..N finger strokes.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PointPattern {
     /// Finger strokes for this stage.
     pub points: Vec<Vec<Point2>>,
     /// Whether finger strokes should be ordered left-to-right before comparison.
     pub order_by_start_position: bool,
-    raw_margins: Arc<OnceLock<FingerprintedMargins>>,
-    ordered_margins: Arc<OnceLock<FingerprintedMargins>>,
+    cache: OnceLock<CachedPatternMargins>,
+}
+
+impl Clone for PointPattern {
+    fn clone(&self) -> Self {
+        // Only the manager reads the cache. An owned copy can be edited before
+        // being inserted again, even if the endpoints and length stay the same.
+        Self::new(self.points.clone(), self.order_by_start_position)
+    }
 }
 
 impl PartialEq for PointPattern {
@@ -69,33 +67,6 @@ impl PartialEq for PointPattern {
 
 impl Eq for PointPattern {}
 
-fn points_fingerprint(strokes: &[Vec<Point2>]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (strokes.len() as u64);
-    for s in strokes {
-        h = h.wrapping_mul(0x0100_0000_01b3) ^ (s.len() as u64);
-        if let Some(first) = s.first() {
-            h = h.wrapping_mul(0x0100_0000_01b3) ^ (u64::from(first.x as u32) << 32 | u64::from(first.y as u32));
-        }
-        if let Some(last) = s.last() {
-            h = h.wrapping_mul(0x0100_0000_01b3) ^ (u64::from(last.x as u32) << 32 | u64::from(last.y as u32));
-        }
-    }
-    h
-}
-
-fn build_cached_margins(strokes: &[Vec<Point2>], ordered: bool) -> CachedPatternMargins {
-    if ordered {
-        let ord = for_comparison(strokes, true);
-        let lens = ord.iter().map(Vec::len).collect();
-        let margins = ord.iter().map(|s| compute_angular_margins(s, 100)).collect();
-        CachedPatternMargins { margins, lens }
-    } else {
-        let lens = strokes.iter().map(Vec::len).collect();
-        let margins = strokes.iter().map(|s| compute_angular_margins(s, 100)).collect();
-        CachedPatternMargins { margins, lens }
-    }
-}
-
 impl PointPattern {
     /// Creates a new [`PointPattern`].
     #[must_use]
@@ -103,8 +74,7 @@ impl PointPattern {
         Self {
             points,
             order_by_start_position,
-            raw_margins: Arc::new(OnceLock::new()),
-            ordered_margins: Arc::new(OnceLock::new()),
+            cache: OnceLock::new(),
         }
     }
 
@@ -114,24 +84,20 @@ impl PointPattern {
         for_comparison(&self.points, order_by_location || self.order_by_start_position)
     }
 
-    /// Returns precomputed angular margins and point counts (invalidating cleanly if `points` mutated).
-    pub(crate) fn cached_data(&self, order_by_location: bool) -> Arc<CachedPatternMargins> {
-        let ordered = order_by_location || self.order_by_start_position;
-        let fp = points_fingerprint(&self.points);
-        let slot = if ordered {
-            &self.ordered_margins
-        } else {
-            &self.raw_margins
-        };
-        let entry = slot.get_or_init(|| FingerprintedMargins {
-            fingerprint: fp,
-            data: Arc::new(build_cached_margins(&self.points, ordered)),
-        });
-        if entry.fingerprint == fp {
-            Arc::clone(&entry.data)
-        } else {
-            Arc::new(build_cached_margins(&self.points, ordered))
-        }
+    pub(crate) fn cached_data(&self) -> &CachedPatternMargins {
+        self.cache.get_or_init(|| {
+            let mut order = Vec::new();
+            if self.points.len() > 1 {
+                order.resize(self.points.len(), 0);
+                sort_strokes(&self.points, &mut order);
+            }
+            let margins = self
+                .points
+                .iter()
+                .map(|s| compute_angular_margins(s, 100))
+                .collect();
+            CachedPatternMargins { margins, order }
+        })
     }
 }
 
@@ -257,7 +223,7 @@ impl GestureManager {
         )
     }
 
-    /// Zero-allocation variant of [`GestureManager::match_capture`] accepting an arbitrary name predicate.
+    /// Matches eligible names without allocating a separate collection of candidates.
     pub fn match_capture_filtered(
         &mut self,
         captured: &[Vec<Point2>],
@@ -280,12 +246,12 @@ impl GestureManager {
             &self.pending_candidates
         };
 
-        let result = match_at_level_scratch(
+        let result = match_at_level(
             captured,
             source_slice,
             filter,
             level,
-            PROBABILITY_THRESHOLD,
+            MatchMode::Capture,
             order_by_location,
             &mut self.scratch,
         );
@@ -319,17 +285,14 @@ impl GestureManager {
         } else {
             &self.pending_candidates
         };
-        let candidates: Vec<&Gesture> = source
-            .iter()
-            .filter(|g| preferred.contains(&g.name))
-            .collect();
-        let m = match_at_level(captured, &candidates, self.gesture_level, threshold, order_by_location);
-        let name = m.gesture_name?;
-        let matched = candidates.iter().find(|g| g.name.eq_ignore_ascii_case(&name))?;
-        let pattern = matched.point_patterns.get(self.gesture_level)?;
-        let cap_cmp = for_comparison(captured, order_by_location || pattern.order_by_start_position);
-        let tpl_cmp = pattern.comparison_points(order_by_location);
-        has_comparable_shape_extents(&cap_cmp, &tpl_cmp).then_some(name)
+        preview_at_level(
+            captured,
+            source,
+            preferred,
+            self.gesture_level,
+            threshold,
+            order_by_location,
+        )
     }
 
     /// Verifies that a scroll-like path did not lose a required directional reversal.
@@ -357,42 +320,15 @@ impl GestureManager {
         if captured.len() != pattern.points.len() {
             return true;
         }
-        let ordered = order_by_location || pattern.order_by_start_position;
-        if ordered && captured.len() <= 8 {
-            let mut c_ord = [0_usize; 8];
-            let mut t_ord = [0_usize; 8];
-            for k in 0..captured.len() {
-                c_ord[k] = k;
-                t_ord[k] = k;
-            }
-            let cmp_pts = |a: &Vec<Point2>, b: &Vec<Point2>| {
-                let (ax, ay) = a.first().map_or((f64::INFINITY, f64::INFINITY), |p| (f64::from(p.x), f64::from(p.y)));
-                let (bx, by) = b.first().map_or((f64::INFINITY, f64::INFINITY), |p| (f64::from(p.x), f64::from(p.y)));
-                ax.total_cmp(&bx).then_with(|| ay.total_cmp(&by))
-            };
-            c_ord[..captured.len()].sort_by(|&a, &b| cmp_pts(&captured[a], &captured[b]));
-            t_ord[..pattern.points.len()].sort_by(|&a, &b| cmp_pts(&pattern.points[a], &pattern.points[b]));
-            for k in 0..captured.len() {
-                let c = &captured[c_ord[k]];
-                let t = &pattern.points[t_ord[k]];
-                if has_lost_retrace(axis_retrace(c, true), axis_retrace(t, true))
-                    || has_lost_retrace(axis_retrace(c, false), axis_retrace(t, false))
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
-        let template = pattern.comparison_points(order_by_location);
-        let cap = for_comparison(captured, ordered);
-        for (c, t) in cap.iter().zip(template.iter()) {
-            if has_lost_retrace(axis_retrace(c, true), axis_retrace(t, true))
-                || has_lost_retrace(axis_retrace(c, false), axis_retrace(t, false))
-            {
-                return false;
-            }
-        }
-        true
+        check_stroke_pairs(
+            captured,
+            &pattern.points,
+            order_by_location || pattern.order_by_start_position,
+            |c, t| {
+                !has_lost_retrace(axis_retrace(c, true), axis_retrace(t, true))
+                    && !has_lost_retrace(axis_retrace(c, false), axis_retrace(t, false))
+            },
+        )
     }
 
     /// Builds a diagnostic evidence string for intent-learning review.
@@ -419,39 +355,16 @@ impl GestureManager {
         if templates.is_empty() {
             return ("模板信息不可用".into(), false, false);
         }
-        let mut ws = MatchWorkspace::new(100);
-        let raw_cap: Vec<Vec<f64>> = captured.iter().map(|c| ws.prepare_margins(c).to_vec()).collect();
-        let ord_cap: Vec<Vec<f64>> = for_comparison(captured, true)
-            .iter()
-            .map(|c| ws.prepare_margins(c).to_vec())
-            .collect();
-
+        let mut scratch = MatchScratch::default();
+        scratch.prepare(captured);
         let mut scored: Vec<(&Gesture, f64)> = templates
             .into_iter()
             .map(|g| {
                 let pat = &g.point_patterns[self.gesture_level];
-                let tpl_cached = pat.cached_data(order_by_location);
-                let use_ord = order_by_location || pat.order_by_start_position;
-                let cap_margins = if use_ord { &ord_cap } else { &raw_cap };
-                let cap_pts = if use_ord {
-                    for_comparison(captured, true)
-                } else {
-                    captured.to_vec()
-                };
-                let avg = cap_pts
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| {
-                        let t_len = tpl_cached.lens[i];
-                        if t_len == 1 || c.len() <= 1 {
-                            if c.len() == t_len { 100.0 } else { 0.0 }
-                        } else {
-                            score_angular_slices(&tpl_cached.margins[i], &cap_margins[i], 100)
-                        }
-                    })
-                    .sum::<f64>()
-                    / (cap_pts.len().max(1) as f64);
-                (g, avg)
+                let sum = scratch
+                    .score(captured, pat, order_by_location, MatchMode::Evidence)
+                    .unwrap_or_default();
+                (g, sum / captured.len().max(1) as f64)
             })
             .collect();
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));

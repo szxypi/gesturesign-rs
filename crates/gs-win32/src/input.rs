@@ -7,6 +7,9 @@ use std::sync::mpsc::Sender;
 #[cfg(windows)]
 use std::sync::{OnceLock, RwLock};
 
+#[cfg(any(windows, test))]
+mod ignore;
+
 #[cfg(windows)]
 struct RuntimeHookPolicy {
     pie_hotkey: String,
@@ -14,8 +17,7 @@ struct RuntimeHookPolicy {
     ignore_fullscreen: bool,
     smart_passthrough: bool,
     wheel_volume_global: bool,
-    need_title: bool,
-    apps: ApplicationManager,
+    exclusions: ignore::Exclusions,
 }
 
 #[cfg(windows)]
@@ -30,8 +32,7 @@ fn policy_lock() -> &'static RwLock<RuntimeHookPolicy> {
             ignore_fullscreen: false,
             smart_passthrough: true,
             wheel_volume_global: false,
-            need_title: false,
-            apps: ApplicationManager::default(),
+            exclusions: ignore::Exclusions::default(),
         })
     })
 }
@@ -40,21 +41,7 @@ fn policy_lock() -> &'static RwLock<RuntimeHookPolicy> {
 pub fn set_mouse_hook_runtime(config: &AppConfig, apps: &ApplicationManager) {
     #[cfg(windows)]
     {
-        use gs_core::{AppTargetKind, MatchUsing};
-        let apps = ApplicationManager {
-            rules: apps
-                .rules
-                .iter()
-                .filter(|rule| rule.kind == AppTargetKind::Ignored && rule.is_enabled)
-                .cloned()
-                .collect(),
-        };
-        let need_title = apps.rules.iter().any(|rule| {
-            matches!(
-                rule.match_using,
-                MatchUsing::WindowTitle | MatchUsing::TitleAndExecutable
-            )
-        });
+        let exclusions = ignore::Exclusions::new(apps);
         if let Ok(mut guard) = policy_lock().write() {
             let shortcut_changed = guard.pie_hotkey != config.quick_actions_hotkey;
             *guard = RuntimeHookPolicy {
@@ -71,8 +58,7 @@ pub fn set_mouse_hook_runtime(config: &AppConfig, apps: &ApplicationManager) {
                 ignore_fullscreen: config.ignore_fullscreen || config.ignore_fullscreen_video,
                 smart_passthrough: config.smart_passthrough,
                 wheel_volume_global: config.mouse_wheel_volume_global,
-                need_title,
-                apps,
+                exclusions,
             };
             if shortcut_changed {
                 win_impl::post_hotkey_update();
@@ -157,6 +143,60 @@ fn pie_hotkey_requires_one_key_and_valid_modifiers() {
     for invalid in ["", "Ctrl+Alt", "Ctrl+A+B", "Ctrll+Space", "Win++F8"] {
         assert!(parse_pie_hotkey(invalid).is_none());
     }
+}
+
+#[test]
+fn hook_exclusions_match_live_rules_across_windows_and_reloads() {
+    use gs_core::WindowContext;
+    let mut apps = ApplicationManager::from_json_str(
+        r#"[
+            {"$type":"IgnoredApp","MatchUsing":2,"MatchString":" Paint ; wPs.ExE, 邮件.exe | |工具 "},
+            {"$type":"IgnoredApp","MatchUsing":0,"MatchString":"Popup"},
+            {"$type":"IgnoredApp","MatchUsing":1,"MatchString":"Private"},
+            {"$type":"IgnoredApp","MatchUsing":3,"MatchString":"^Doc[0-9]+[|]edit[.]exe$","IsRegEx":true},
+            {"$type":"IgnoredApp","MatchUsing":2,"MatchString":"^editor[0-9]+","IsRegEx":true},
+            {"$type":"IgnoredApp","MatchUsing":2,"MatchString":"edit","IsEnabled":false},
+            {"$type":"UserApp","MatchUsing":2,"MatchString":"edit"}
+        ]"#,
+    )
+    .unwrap();
+    let check = |apps: &ApplicationManager| {
+        let exclusions = ignore::Exclusions::new(apps);
+        assert!(exclusions.need_title);
+        for (exe, class, title) in [
+            ("edit.exe", "Main", "Doc"),
+            ("edit.exe", "Main", "Private"),
+            ("edit.exe", "Main", "Doc"),
+            ("edit.exe", "Popup", "Doc"),
+            ("edit.exe", "Main", "Doc2"),
+            ("Editor7", "", ""),
+            ("PAINT.EXE", "", ""),
+            ("paint.exe.exe", "", ""),
+            ("WPS", "", ""),
+            ("WPS.exe.exe", "", ""),
+            ("邮件", "", ""),
+            ("工具.exe", "", ""),
+            ("", "", ""),
+            ("edit.exe", "Main", "Doc"),
+        ] {
+            let win = WindowContext {
+                executable: exe.into(),
+                class_name: class.into(),
+                title: title.into(),
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                assert_eq!(
+                    exclusions.is_ignored(&win),
+                    apps.is_window_ignored(&win),
+                    "{win:?}"
+                );
+            }
+        }
+    };
+    check(&apps);
+    apps.rules[5].is_enabled = true;
+    check(&apps);
 }
 
 /// Spawns the dedicated Win32 hook & message-loop thread feeding `tx`.
@@ -689,7 +729,7 @@ mod win_impl {
         }
 
         let policy = policy_lock().read().ok()?;
-        let cfg = policy.config;
+        let mut cfg = policy.config;
         let trigger = cfg.trigger_button;
         let point = Point2::new(info.pt.x, info.pt.y);
         let now_ms = now_ms();
@@ -744,7 +784,7 @@ mod win_impl {
                     let probe = window_for_hook(
                         point.x,
                         point.y,
-                        policy.need_title,
+                        policy.exclusions.need_title,
                         policy.ignore_fullscreen || policy.smart_passthrough,
                     );
                     let is_browser = gs_core::is_browser_executable(&probe.context.executable);
@@ -755,12 +795,13 @@ mod win_impl {
                         || (policy.smart_passthrough
                             && probe.is_borderless_fullscreen
                             && !is_browser)
-                        || policy.apps.is_window_ignored(&probe.context)
+                        || policy.exclusions.is_ignored(&probe.context)
                     {
                         return None;
                     }
                     let wheel_allowed =
                         cfg.wheel_enabled && (policy.wheel_volume_global || is_browser);
+                    cfg = cfg.for_press(policy.smart_passthrough, &probe.context.executable);
                     (probe.is_desktop_surface, wheel_allowed)
                 };
                 let mon = monitor_metrics_at(point.x, point.y);

@@ -6,6 +6,7 @@ members = [
     "crates/gs-plugins",
     "crates/gs-win32",
     "crates/gs-daemon",
+    "crates/gs-widgets",
     "crates/gs-ui",
     "crates/gs-installer",
 ]
@@ -18,6 +19,7 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 gs-core = { path = "crates/gs-core" }
+gs-widgets = { path = "crates/gs-widgets" }
 gs-i18n = { path = "crates/gs-i18n" }
 gs-plugins = { path = "crates/gs-plugins" }
 gs-win32 = { path = "crates/gs-win32" }

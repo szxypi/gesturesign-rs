@@ -1,154 +1,187 @@
 //! Main GPUI desktop shell: NavigationView, TitleBar, Global Search, and Pie Overlay.
 
 use crate::pages;
-use crate::pages::common::{action_btn, badge};
+use crate::pages::common::{action_btn, danger_btn};
 use crate::state::{ActiveTextInput, NavTab, UiState};
 use crate::widgets::icons::{IconKind, render_icon};
 use crate::widgets::pie_overlay::render_pie_widget;
-use crate::theme::GsTheme;
+use crate::widgets::scroll::{ScrollArea, focus_target, reveal_focus};
 use gpui::{
-    AnyElement, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, PaintQuad, Pixels, Render, ScrollHandle, Window, canvas, div, point,
-    prelude::*, px, size,
+    AnyElement, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton, Render, Window, div,
+    prelude::*, px,
 };
 use gs_win32::is_xbox_fullscreen_active;
 
 mod text_input;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ActiveScrollbar {
-    Sidebar,
-    Content,
-}
-
 /// Top-level GPUI window root entity.
 pub struct GestureSignShell {
-    /// Complete mutable application & daemon state.
     pub state: UiState,
     focus_handle: FocusHandle,
-    nav_scroll: ScrollHandle,
-    content_scroll: ScrollHandle,
-    dragging_scroll: Option<ActiveScrollbar>,
+    editor: text_input::Editor,
+    pub compact: bool,
+    pub wide: bool,
+    pub viewport_height: f32,
+    pub show_app_editor: bool,
+    pub show_ignored_presets: bool,
+    pub detail_anchor: gpui::ScrollAnchor,
+    nav_scroll: ScrollArea,
+    content_scroll: ScrollArea,
+    pub action_scroll: ScrollArea,
+    pub gesture_scroll: ScrollArea,
+    pub pie_scroll: ScrollArea,
+    overlay_scroll: ScrollArea,
+    overlay_focus: FocusHandle,
+    overlay_origin: Option<FocusHandle>,
+    pending_confirmation: Option<(gpui::ElementId, String)>,
 }
 
 impl GestureSignShell {
-    /// Creates a new [`GestureSignShell`] with initialized focus handle.
     #[must_use]
     pub fn new(state: UiState, cx: &mut Context<Self>) -> Self {
+        let content_scroll = ScrollArea::default();
         Self {
             state,
             focus_handle: cx.focus_handle(),
-            nav_scroll: ScrollHandle::new(),
-            content_scroll: ScrollHandle::new(),
-            dragging_scroll: None,
+            editor: text_input::Editor::new(cx),
+            compact: false,
+            wide: true,
+            nav_scroll: ScrollArea::default(),
+            viewport_height: 800.,
+            show_app_editor: false,
+            show_ignored_presets: false,
+            detail_anchor: gpui::ScrollAnchor::for_handle(content_scroll.handle.clone()),
+            content_scroll,
+            action_scroll: ScrollArea::default(),
+            gesture_scroll: ScrollArea::default(),
+            pie_scroll: ScrollArea::default(),
+            overlay_scroll: ScrollArea::default(),
+            overlay_focus: cx.focus_handle(),
+            overlay_origin: None,
+            pending_confirmation: None,
         }
     }
 
-    fn scroll_handle_for(&self, which: ActiveScrollbar) -> &ScrollHandle {
-        match which {
-            ActiveScrollbar::Sidebar => &self.nav_scroll,
-            ActiveScrollbar::Content => &self.content_scroll,
+    pub fn new_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_confirmation();
+        self.state.search_query.clear();
+        self.action_scroll.reset();
+        if self.state.create_new_action() {
+            self.focus_input(ActiveTextInput::ActionName, window, cx);
         }
     }
 
-    fn scroll_from_pointer(&self, which: ActiveScrollbar, window_y: f32) {
-        let handle = self.scroll_handle_for(which);
-        let bounds = handle.bounds();
-        let max_scroll = f32::from(handle.max_offset().y);
-        let track_top = f32::from(bounds.origin.y) + 6.0;
-        let track_h = (f32::from(bounds.size.height) - 12.0).max(1.0);
-        if max_scroll <= 0.5 || track_h <= 1.0 {
+    pub fn navigate(&mut self, tab: NavTab) {
+        if self.state.active_tab == NavTab::Actions && tab != NavTab::Actions {
+            self.state.status_banner = None;
+        }
+        self.state.active_tab = tab;
+        self.state.active_input = None;
+        self.cancel_confirmation();
+        self.content_scroll.reset();
+    }
+
+    pub fn cancel_confirmation(&mut self) {
+        if let Some((_, prompt)) = self.pending_confirmation.take()
+            && self.state.status_banner.as_ref() == Some(&prompt)
+        {
+            self.state.status_banner = None;
+        }
+    }
+
+    pub(crate) fn remove_button(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        label: &str,
+        subject: String,
+        cx: &Context<Self>,
+        remove: impl Fn(&mut Self) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        self.confirm_button(
+            id,
+            format!("确定删除{subject}？按 Esc 取消。"),
+            |id, armed| {
+                danger_btn(
+                    id,
+                    if armed { "确认删除" } else { label },
+                    self.state.theme(),
+                )
+                .aria_description(subject)
+            },
+            cx,
+            remove,
+        )
+    }
+
+    /// A second activation confirms the same target. Escape and outside clicks cancel.
+    pub(crate) fn confirm_button(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        prompt: String,
+        render: impl FnOnce(gpui::ElementId, bool) -> gpui::Stateful<gpui::Div>,
+        cx: &Context<Self>,
+        apply: impl Fn(&mut Self) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id = id.into();
+        let armed = self
+            .pending_confirmation
+            .as_ref()
+            .is_some_and(|(pending, msg)| *pending == id && msg == &prompt)
+            && self.state.status_banner.as_ref() == Some(&prompt);
+        render(id.clone(), armed)
+            .when(armed, |el| {
+                el.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.cancel_confirmation();
+                    cx.notify();
+                }))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.cancel_confirmation();
+                if armed {
+                    apply(this);
+                } else {
+                    this.pending_confirmation = Some((id.clone(), prompt.clone()));
+                    this.state.status_banner = Some(prompt.clone());
+                    window.on_next_frame(reveal_focus);
+                }
+                cx.notify();
+            }))
+    }
+
+    pub fn open_pie_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self
+            .state
+            .radial_menus
+            .menus
+            .get(self.state.selected_menu_idx)
+            .is_some_and(|m| !m.items.is_empty())
+        {
+            self.state.status_banner = Some("请先新增一个轮盘扇区。".into());
+            cx.notify();
             return;
         }
-        let ratio = ((window_y - track_top) / track_h).clamp(0.0, 1.0);
-        let cur_x = handle.offset().x;
-        handle.set_offset(point(cur_x, px(-(ratio * max_scroll))));
+        self.overlay_origin = window.focused(cx);
+        self.state.show_pie_overlay = true;
+        self.state.hovered_pie_wedge = None;
+        self.overlay_scroll.reset();
+        self.overlay_focus.focus(window, cx);
+        cx.notify();
     }
 
-    fn render_vertical_scrollbar(
-        &self,
-        id: &'static str,
-        which: ActiveScrollbar,
-        theme: GsTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let handle = self.scroll_handle_for(which).clone();
-        let active_drag = self.dragging_scroll == Some(which);
-        let thumb_color = if active_drag {
-            theme.accent
-        } else {
-            gpui::Rgba {
-                a: 0.42,
-                ..theme.muted
-            }
-        };
-        let track_color = gpui::Rgba {
-            a: 0.08,
-            ..theme.muted
-        };
-
-        div()
-            .id(id)
-            .absolute()
-            .top(px(6.0))
-            .bottom(px(6.0))
-            .right(px(3.0))
-            .w(px(10.0))
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    this.dragging_scroll = Some(which);
-                    this.scroll_from_pointer(which, f32::from(ev.position.y));
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .child(
-                canvas(
-                    move |_bounds, _window, _cx| {},
-                    move |bounds: Bounds<Pixels>, _, window, _cx| {
-                        let max_scroll = f32::from(handle.max_offset().y);
-                        let viewport_h = f32::from(handle.bounds().size.height);
-                        let track_h = f32::from(bounds.size.height);
-                        if max_scroll <= 1.0 || viewport_h <= 1.0 || track_h <= 4.0 {
-                            return;
-                        }
-                        let total_h = viewport_h + max_scroll;
-                        let thumb_h = ((viewport_h / total_h) * track_h).clamp(28.0, track_h);
-                        let scrolled = (-f32::from(handle.offset().y)).clamp(0.0, max_scroll);
-                        let thumb_travel = (track_h - thumb_h).max(0.0);
-                        let thumb_y =
-                            f32::from(bounds.origin.y) + (scrolled / max_scroll) * thumb_travel;
-                        let track_x = f32::from(bounds.origin.x) + 2.0;
-                        let bar_w = (f32::from(bounds.size.width) - 4.0).max(4.0);
-
-                        let track_bounds = Bounds::new(
-                            point(px(track_x), bounds.origin.y),
-                            size(px(bar_w), bounds.size.height),
-                        );
-                        window.paint_quad(PaintQuad {
-                            corner_radii: px(bar_w * 0.5).into(),
-                            ..gpui::fill(track_bounds, track_color)
-                        });
-
-                        let thumb_bounds = Bounds::new(
-                            point(px(track_x), px(thumb_y)),
-                            size(px(bar_w), px(thumb_h)),
-                        );
-                        window.paint_quad(PaintQuad {
-                            corner_radii: px(bar_w * 0.5).into(),
-                            ..gpui::fill(thumb_bounds, thumb_color)
-                        });
-                    },
-                )
-                .size_full(),
-            )
-            .into_any_element()
+    pub fn close_pie_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.show_pie_overlay = false;
+        self.state.hovered_pie_wedge = None;
+        self.overlay_origin
+            .take()
+            .as_ref()
+            .unwrap_or(&self.focus_handle)
+            .focus(window, cx);
+        window.on_next_frame(reveal_focus);
+        cx.notify();
     }
 
     fn commit_cmd_text_field(&mut self, target: ActiveTextInput, value: String) {
-        use gs_plugins::catalog::{HotKeySettings, LaunchAppSettings, RunCommandSettings, parse_settings};
+        use gs_plugins::catalog::{HotKeySettings, parse_settings};
         let Some(cmd) = self.state.selected_command_mut() else {
             return;
         };
@@ -157,34 +190,36 @@ impl GestureSignShell {
                 cmd.name = value;
             }
             ActiveTextInput::CmdHotKey => {
-                let parsed = HotKeySettings::parse_shortcut(&value);
+                let mut parsed = HotKeySettings::parse_shortcut(&value);
+                parsed.send_by_keybd_event =
+                    parse_settings::<HotKeySettings>(cmd).send_by_keybd_event;
                 if let Ok(json) = serde_json::to_string(&parsed) {
                     cmd.command_settings = json;
                 }
             }
             ActiveTextInput::CmdLaunchPath => {
-                let mut s: LaunchAppSettings = parse_settings(cmd);
+                let mut s = pages::actions_commands::launch_settings(cmd);
                 s.path = value;
                 if let Ok(json) = serde_json::to_string(&s) {
                     cmd.command_settings = json;
                 }
             }
             ActiveTextInput::CmdLaunchArgs => {
-                let mut s: LaunchAppSettings = parse_settings(cmd);
+                let mut s = pages::actions_commands::launch_settings(cmd);
                 s.arguments = value;
                 if let Ok(json) = serde_json::to_string(&s) {
                     cmd.command_settings = json;
                 }
             }
             ActiveTextInput::CmdScript => {
-                let mut s: RunCommandSettings = parse_settings(cmd);
+                let mut s = pages::actions_commands::script_settings(cmd);
                 s.command = value;
                 if let Ok(json) = serde_json::to_string(&s) {
                     cmd.command_settings = json;
                 }
             }
             ActiveTextInput::CmdScriptArgs => {
-                let mut s: RunCommandSettings = parse_settings(cmd);
+                let mut s = pages::actions_commands::script_settings(cmd);
                 s.arguments = value;
                 if let Ok(json) = serde_json::to_string(&s) {
                     cmd.command_settings = json;
@@ -199,7 +234,6 @@ impl GestureSignShell {
     }
 
     fn read_cmd_text_field(&self, target: ActiveTextInput) -> Option<String> {
-        use gs_plugins::catalog::{LaunchAppSettings, RunCommandSettings, parse_settings};
         if target == ActiveTextInput::CmdHotKey {
             return Some(self.state.cmd_hotkey_buf.clone());
         }
@@ -215,68 +249,102 @@ impl GestureSignShell {
             .get(cmd_idx)?;
         Some(match target {
             ActiveTextInput::CmdName => cmd.name.clone(),
-            ActiveTextInput::CmdLaunchPath => parse_settings::<LaunchAppSettings>(cmd).path,
-            ActiveTextInput::CmdLaunchArgs => parse_settings::<LaunchAppSettings>(cmd).arguments,
-            ActiveTextInput::CmdScript => parse_settings::<RunCommandSettings>(cmd).command,
-            ActiveTextInput::CmdScriptArgs => parse_settings::<RunCommandSettings>(cmd).arguments,
+            ActiveTextInput::CmdLaunchPath => pages::actions_commands::launch_settings(cmd).path,
+            ActiveTextInput::CmdLaunchArgs => {
+                pages::actions_commands::launch_settings(cmd).arguments
+            }
+            ActiveTextInput::CmdScript => pages::actions_commands::script_settings(cmd).command,
+            ActiveTextInput::CmdScriptArgs => {
+                pages::actions_commands::script_settings(cmd).arguments
+            }
             ActiveTextInput::CmdText => cmd.command_settings.clone(),
             _ => return None,
         })
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.composition.is_some() {
+        if self
+            .state
+            .active_input
+            .is_some_and(|field| self.editor.is_composing(field, cx))
+        {
             // Candidate selection, cancellation and editing belong to the IME.
             return;
         }
-        if ev.keystroke.key == "escape" && self.state.show_pie_overlay {
-            self.state.show_pie_overlay = false;
+        let key = ev.keystroke.key.as_str();
+        if key == "tab" {
+            self.cancel_confirmation();
+            let reverse = ev.keystroke.modifiers.shift;
+            if reverse {
+                window.focus_prev(cx)
+            } else {
+                window.focus_next(cx)
+            }
+            if self.state.show_pie_overlay && !self.overlay_focus.contains_focused(window, cx) {
+                if reverse {
+                    self.focus_handle.focus(window, cx);
+                    window.focus_prev(cx);
+                } else {
+                    self.overlay_focus.focus(window, cx);
+                    window.focus_next(cx);
+                }
+            }
+            reveal_focus(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
             cx.notify();
             return;
         }
-        if ev.keystroke.key == "escape"
-            && (self.state.confirm_delete_app.is_some() || self.state.confirm_delete_action)
+        if self.state.show_pie_overlay {
+            if key == "escape" {
+                self.close_pie_preview(window, cx);
+            }
+            return;
+        }
+        if ev.keystroke.modifiers.control
+            && key.eq_ignore_ascii_case("f")
+            && matches!(
+                self.state.active_tab,
+                NavTab::Actions | NavTab::Gestures | NavTab::Ignored
+            )
+            && !(self.state.config.xbox_big_screen_mode && is_xbox_fullscreen_active())
         {
-            self.state.confirm_delete_app = None;
-            self.state.confirm_delete_action = false;
+            self.focus_input(ActiveTextInput::Search, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key == "escape" && self.pending_confirmation.is_some() {
+            self.cancel_confirmation();
             cx.notify();
             return;
         }
         let Some(target) = self.state.active_input else {
             return;
         };
-        let key = ev.keystroke.key.as_str();
         if matches!(key, "enter" | "escape") {
             let save = !matches!(
                 target,
-                ActiveTextInput::Search | ActiveTextInput::DraftName | ActiveTextInput::BatchIgnored
+                ActiveTextInput::Search
+                    | ActiveTextInput::DraftName
+                    | ActiveTextInput::BatchIgnored
             );
-            if save {
-                self.state.sync_apps();
-                self.state.status_banner = Some("已保存编辑内容".into());
+            if save && self.state.sync_apps() {
+                let app = self.state.apps.rules.get(self.state.selected_app_idx);
+                let message = match app {
+                    Some(rule) if !rule.is_enabled => "编辑内容已保存。此应用规则已停用。",
+                    Some(rule) if UiState::validate_app_match(rule).is_some() => {
+                        "编辑内容已保存。规则未生效，请修正匹配条件。"
+                    }
+                    _ => "已保存编辑内容",
+                };
+                self.state.status_banner = Some(message.into());
             }
             if save || key == "escape" {
+                self.focus_handle.focus(window, cx);
                 self.state.active_input = None;
                 cx.notify();
             }
-            return;
-        }
-
-        // Printable characters and IME commits arrive through EntityInputHandler.
-        if key == "backspace" {
-            if let Some(mut value) = self.input_value(target)
-                && value.pop().is_some()
-            {
-                self.commit_input(target, value, cx);
-                window.notify_text_input_changed(&self.focus_handle);
-            }
-            cx.stop_propagation();
-        } else if ev.keystroke.modifiers.control && key.eq_ignore_ascii_case("v") {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let text = text.replace(['\r', '\n'], " ");
-                gpui::EntityInputHandler::replace_text_in_range(self, None, text.trim(), window, cx);
-                window.notify_text_input_changed(&self.focus_handle);
-            }
+            window.prevent_default();
             cx.stop_propagation();
         }
     }
@@ -303,74 +371,123 @@ fn nav_icon(tab: NavTab) -> IconKind {
 }
 
 impl Render for GestureSignShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.state.composition.as_ref().is_some_and(|c| Some(c.target) != self.state.active_input) {
-            self.state.composition = None;
-        }
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_input_focus(window, cx);
+        self.state.system_dark = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
         let theme = self.state.theme();
+        self.viewport_height = f32::from(window.viewport_size().height);
+        self.compact = f32::from(window.viewport_size().width)
+            < if theme.large_controls { 1080. } else { 960. };
+        self.wide = f32::from(window.viewport_size().width) >= 1160.;
+        let narrow = f32::from(window.viewport_size().width) < 880.;
+        let rail_fg = theme.rail_text();
+        let rail_accent = theme.rail_accent();
         let xbox_active = self.state.config.xbox_big_screen_mode && is_xbox_fullscreen_active();
 
-        let mut nav_col = div()
-            .id("sidebar-nav")
-            .w_full()
-            .h_full()
-            .min_h(px(0.0))
-            .p(px(12.0))
-            .pr(px(16.0))
+        let mut nav_col = self
+            .nav_scroll
+            .pane("sidebar-nav")
+            .size_full()
+            .pl(px(if narrow { 8. } else { 12. }))
+            .pr(px(16.))
+            .pb(px(12.))
             .flex()
             .flex_col()
-            .gap(px(5.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.nav_scroll);
-
-        for (idx, &(tab, label_text, _)) in NavTab::all().iter().enumerate() {
-            let active = self.state.active_tab == tab;
-            let icon_col = if active { theme.accent } else { theme.muted };
-            nav_col = nav_col.child(
+            .gap(px(4.))
+            .child(
                 div()
-                    .id(("nav-tab", idx))
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(px(9.0))
-                    .bg(if active { theme.accent_soft } else { theme.surface })
+                    .h(px(72.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .pl(px(if narrow { 2. } else { 6. }))
+                    .text_size(px(if narrow { 15. } else { 17. }))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(gpui::white())
+                    .child(render_icon(IconKind::Gesture, 24., rail_accent))
+                    .child(if narrow {
+                        "GestureSign"
+                    } else {
+                        "GestureSign RS"
+                    }),
+            );
+        for (idx, &(tab, label, _)) in NavTab::all().iter().enumerate() {
+            if idx == 4 || idx == 7 {
+                nav_col = nav_col.child(
+                    div()
+                        .mx(px(8.))
+                        .my(px(8.))
+                        .h(px(1.))
+                        .flex_shrink_0()
+                        .bg(theme.rail_selected()),
+                );
+            }
+            let active = self.state.active_tab == tab;
+            nav_col = nav_col.child(
+                focus_target(("nav-tab", idx))
+                    .role(gpui::Role::Button)
+                    .aria_label(label)
+                    .aria_selected(active)
+                    .focus_visible(|s| s.border_color(rail_accent).bg(theme.rail_selected()))
+                    .h(px(if theme.large_controls { 48. } else { 42. }))
+                    .flex_shrink_0()
+                    .px(px(if narrow { 8. } else { 12. }))
+                    .rounded(px(8.))
                     .border_1()
-                    .border_color(if active { theme.accent } else { theme.surface })
+                    .border_color(if active && theme.is_dark {
+                        theme.accent
+                    } else {
+                        gpui::transparent_black().into()
+                    })
+                    .bg(if active {
+                        theme.rail_selected()
+                    } else {
+                        theme.rail()
+                    })
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme.card_hover))
+                    .hover(|s| s.bg(theme.rail_selected()))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.active_tab = tab;
-                        this.state.active_input = None;
-                        this.state.confirm_delete_app = None;
-                        this.state.confirm_delete_action = false;
-                        this.content_scroll.set_offset(point(px(0.0), px(0.0)));
+                        this.navigate(tab);
                         cx.notify();
                     }))
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(if narrow { 8. } else { 12. }))
                     .text_size(px(theme.body_px()))
                     .font_weight(if active {
                         gpui::FontWeight::SEMIBOLD
                     } else {
                         gpui::FontWeight::MEDIUM
                     })
-                    .text_color(theme.text)
-                    .child(render_icon(nav_icon(tab), 17.0, icon_col))
-                    .child(label_text),
+                    .text_color(if active {
+                        gpui::white().into()
+                    } else {
+                        rail_fg
+                    })
+                    .child(render_icon(
+                        nav_icon(tab),
+                        18.,
+                        if active { rail_accent } else { rail_fg },
+                    ))
+                    .child(label),
             );
         }
-
         let nav_panel = div()
-            .w(px(192.0))
+            .w(px(if narrow { 156. } else { 200. }))
             .flex_shrink_0()
             .h_full()
-            .min_h(px(0.0))
-            .bg(theme.surface)
-            .border_r_1()
-            .border_color(theme.border)
+            .min_h(px(0.))
+            .bg(theme.rail())
             .relative()
             .child(nav_col)
-            .child(self.render_vertical_scrollbar("nav-scrollbar", ActiveScrollbar::Sidebar, theme, cx));
+            .child(
+                self.nav_scroll
+                    .bar("nav-scrollbar", theme.rail_text(), theme.rail_accent()),
+            );
 
         let page_body: AnyElement = match self.state.active_tab {
             NavTab::Actions => pages::actions::render(self, cx),
@@ -384,16 +501,11 @@ impl Render for GestureSignShell {
             NavTab::About => pages::about::render(self, cx),
         };
 
-        let content_scroll = div()
-            .id("main-content-scroll")
-            .w_full()
-            .h_full()
-            .min_w(px(0.0))
-            .min_h(px(0.0))
-            .p(px(20.0))
-            .pr(px(24.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.content_scroll)
+        let content_scroll = self
+            .content_scroll
+            .pane("main-content-scroll")
+            .size_full()
+            .p(px(if narrow { 16. } else { 28. }))
             .child(page_body);
 
         let content_panel = div()
@@ -403,190 +515,217 @@ impl Render for GestureSignShell {
             .h_full()
             .relative()
             .child(content_scroll)
-            .child(self.render_vertical_scrollbar("content-scrollbar", ActiveScrollbar::Content, theme, cx));
-
-        let body_row = if theme.is_rtl {
-            div()
-                .flex_1()
-                .min_h(px(0.0))
-                .flex()
-                .child(content_panel)
-                .child(nav_panel)
-        } else {
-            div()
-                .flex_1()
-                .min_h(px(0.0))
-                .flex()
-                .child(nav_panel)
-                .child(content_panel)
-        };
-
-        let mut search_box = div()
-            .id("global-search-box")
-            .flex_1()
-            .min_w(px(120.0))
-            .max_w(px(340.0))
-            .px(px(14.0))
-            .py(px(7.0))
-            .rounded(px(999.0))
-            .bg(theme.card)
-            .border_1()
-            .border_color(if self.state.active_input == Some(ActiveTextInput::Search) {
-                theme.accent
-            } else {
-                theme.border
-            })
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.state.active_input = Some(ActiveTextInput::Search);
-                cx.notify();
-            }))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(render_icon(IconKind::Search, 15.0, theme.muted))
-                    .child(
-                        div()
-                            .text_size(px(theme.body_px()))
-                            .text_color(if self.state.search_query.is_empty() {
-                                theme.muted
-                            } else {
-                                theme.text
-                            })
-                            .child(self.state.field_text(
-                                ActiveTextInput::Search,
-                                &self.state.search_query,
-                                "搜索动作、手势或应用规则...",
-                                cx,
-                            )),
-                    ),
+                self.content_scroll
+                    .bar("content-scrollbar", theme.muted, theme.accent),
             );
-        if !self.state.search_query.is_empty() {
-            search_box = search_box.child(
-                div()
-                    .id("btn-clear-search")
-                    .px(px(6.0))
-                    .rounded(px(999.0))
-                    .text_size(px(theme.meta_px()))
-                    .text_color(theme.muted)
-                    .hover(|s| s.text_color(theme.text).bg(theme.card_hover))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.search_query.clear();
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
-                    .child("×"),
-            );
-        }
 
+        let search_hint = match self.state.active_tab {
+            NavTab::Actions => Some("搜索应用、动作或手势"),
+            NavTab::Ignored => Some("搜索忽略规则"),
+            NavTab::Gestures => Some("搜索手势名称"),
+            _ => None,
+        };
+        let enabled = self.state.config.recognition_enabled;
         let title_bar = div()
-            .min_h(px(60.0))
-            .px(px(18.0))
-            .py(px(8.0))
-            .bg(theme.surface)
+            .h(px(64.))
+            .flex_shrink_0()
+            .px(px(if narrow { 16. } else { 28. }))
+            .bg(theme.card)
             .border_b_1()
             .border_color(theme.border)
             .flex()
-            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
-            .child(
+            .gap(px(12.))
+            .child(if let Some(hint) = search_hint {
+                let searching = self.state.active_input == Some(ActiveTextInput::Search);
+                self.input_box(
+                    "global-search-box",
+                    ActiveTextInput::Search,
+                    hint,
+                    &self.state.search_query,
+                    cx,
+                )
+                .aria_keyshortcuts("Control+F")
+                .flex_1()
+                .min_w(px(0.))
+                .max_w(px(392.))
+                .h(px(38.))
+                .px(px(12.))
+                .rounded(px(8.))
+                .bg(if searching { theme.card } else { theme.bg })
+                .border_1()
+                .border_color(if searching {
+                    theme.accent
+                } else {
+                    theme.border
+                })
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(render_icon(IconKind::Search, 16., theme.muted))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(theme.body_px()))
+                        .text_color(if self.state.search_query.is_empty() {
+                            theme.muted
+                        } else {
+                            theme.text
+                        })
+                        .child(self.field_text(
+                            ActiveTextInput::Search,
+                            &self.state.search_query,
+                            hint,
+                        )),
+                )
+                .when(!narrow && self.state.search_query.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_color(theme.muted)
+                            .text_size(px(theme.meta_px()))
+                            .child("Ctrl+F"),
+                    )
+                })
+                .when(!self.state.search_query.is_empty(), |el| {
+                    el.child(
+                        action_btn("btn-clear-search", "清空", false, theme)
+                            .px(px(6.))
+                            .py(px(2.))
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.state.search_query.clear();
+                                this.state.active_input = None;
+                                this.content_scroll.reset();
+                                this.action_scroll.reset();
+                                this.gesture_scroll.reset();
+                                this.focus_input(ActiveTextInput::Search, w, cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
+                    )
+                })
+                .into_any_element()
+            } else {
                 div()
+                    .text_color(theme.muted)
+                    .text_size(px(theme.body_px()))
+                    .child(match self.state.config.mouse_gesture_button {
+                        gs_core::MouseButton::Right => "鼠标右键触发",
+                        gs_core::MouseButton::Middle => "鼠标中键触发",
+                        gs_core::MouseButton::XButton1 => "侧键 1 触发",
+                        gs_core::MouseButton::XButton2 => "侧键 2 触发",
+                        _ => "鼠标手势",
+                    })
+                    .into_any_element()
+            })
+            .child(
+                focus_target("btn-master-rec")
+                    .role(gpui::Role::Switch)
+                    .aria_label("手势识别")
+                    .aria_toggled(if enabled {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    })
+                    .focus_visible(|s| s.border_color(theme.accent))
+                    .border_1()
+                    .border_color(theme.card)
+                    .rounded(px(8.))
+                    .px(px(8.))
+                    .py(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.bg))
                     .flex()
                     .flex_shrink_0()
                     .items_center()
-                    .gap(px(10.0))
-                    .child(render_icon(IconKind::Gesture, 22.0, theme.accent))
+                    .gap(px(8.))
+                    .text_size(px(theme.body_px()))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(if enabled {
+                        "手势识别已开启"
+                    } else {
+                        "手势识别已暂停"
+                    })
                     .child(
                         div()
-                            .text_size(px(theme.subhead_px()))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme.text)
-                            .child("GestureSign 手势控制"),
+                            .w(px(38.))
+                            .h(px(22.))
+                            .rounded(px(11.))
+                            .relative()
+                            .bg(if enabled { theme.success } else { theme.muted })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(3.))
+                                    .left(px(if enabled { 19. } else { 3. }))
+                                    .size(px(16.))
+                                    .rounded_full()
+                                    .bg(theme.on_accent()),
+                            ),
                     )
-                    .child(badge("鼠标优先 • Rust + GPUI", theme.accent, theme)),
-            )
-            .child(search_box)
-            .child(
-                action_btn(
-                    "btn-master-rec",
-                    if self.state.config.recognition_enabled {
-                        "手势识别：已开启"
-                    } else {
-                        "手势识别：已暂停"
-                    },
-                    self.state.config.recognition_enabled,
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.config.recognition_enabled =
-                        !this.state.config.recognition_enabled;
-                    this.state.daemon.capture.mode = if this.state.config.recognition_enabled {
-                        gs_daemon::CaptureMode::Normal
-                    } else {
-                        gs_daemon::CaptureMode::UserDisabled
-                    };
-                    if let Some(tray) = cx.try_global::<crate::tray::SystemTrayHandle>() {
-                        tray.set_recognition_enabled(this.state.config.recognition_enabled);
-                    }
-                    this.state.sync_config();
-                    cx.notify();
-                })),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let enabled = !this.state.config.recognition_enabled;
+                        this.state.config.recognition_enabled = enabled;
+                        this.state.daemon.capture.mode = if enabled {
+                            gs_daemon::CaptureMode::Normal
+                        } else {
+                            gs_daemon::CaptureMode::UserDisabled
+                        };
+                        if let Some(tray) = cx.try_global::<crate::tray::SystemTrayHandle>() {
+                            tray.set_recognition_enabled(enabled);
+                        }
+                        this.state.sync_config();
+                        cx.notify();
+                    })),
             );
 
         let mut root = div()
             .id("shell-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if let Some(which) = this.dragging_scroll {
-                    if ev.pressed_button != Some(MouseButton::Left) {
-                        this.dragging_scroll = None;
-                    } else {
-                        this.scroll_from_pointer(which, f32::from(ev.position.y));
-                    }
-                    cx.notify();
-                }
-            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    let mut changed = false;
-                    if this.dragging_scroll.take().is_some() {
-                        changed = true;
-                    }
                     if !this.state.active_pad_stroke.is_empty() {
                         this.state.finish_active_pad_stroke();
-                        changed = true;
-                    }
-                    if changed {
                         cx.notify();
                     }
                 }),
             )
             .size_full()
             .bg(theme.bg)
+            .font_family("Microsoft YaHei UI")
+            .text_size(px(theme.body_px()))
             .text_color(theme.text)
             .flex()
             .flex_col();
 
-        if !xbox_active {
-            root = root.child(title_bar);
-        }
-
-        root = root.child(body_row);
+        let work = div()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .when(!xbox_active, |el| el.child(title_bar))
+            .child(content_panel);
+        let body = div().flex_1().min_h(px(0.)).flex();
+        root = root.child(if theme.is_rtl {
+            body.child(work).child(nav_panel)
+        } else {
+            body.child(nav_panel).child(work)
+        });
 
         if let Some(msg) = &self.state.status_banner {
             root = root.child(
                 div()
-                    .h(px(42.0))
+                    .min_h(px(48.0))
+                    .flex_shrink_0()
+                    .gap(px(12.))
+                    .py(px(4.))
                     .px(px(16.0))
                     .bg(theme.surface)
                     .border_t_1()
@@ -596,43 +735,61 @@ impl Render for GestureSignShell {
                     .justify_between()
                     .text_size(px(theme.meta_px()))
                     .text_color(theme.text)
-                    .child(msg.clone())
                     .child(
-                        action_btn("btn-clear-toast", "关闭", false, theme).on_click(
-                            cx.listener(|this, _, _, cx| {
+                        div()
+                            .id("status-message")
+                            .role(gpui::Role::Status)
+                            .aria_label(msg.clone())
+                            .flex_1()
+                            .min_w(px(0.))
+                            .max_h(px(68.))
+                            .overflow_y_scroll()
+                            .child(msg.clone()),
+                    )
+                    .child(
+                        action_btn("btn-clear-toast", "关闭", false, theme).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.cancel_confirmation();
                                 this.state.status_banner = None;
                                 cx.notify();
-                            }),
-                        ),
+                            },
+                        )),
                     ),
             );
         }
 
         if self.state.show_pie_overlay
-            && let Some(menu) = self.state.radial_menus.menus.get(self.state.selected_menu_idx)
+            && let Some(menu) = self
+                .state
+                .radial_menus
+                .menus
+                .get(self.state.selected_menu_idx)
         {
             let pie = render_pie_widget(
                 "pie-overlay",
                 menu,
-                self.state.radial_menus.theme,
-                self.state.radial_menus.radius,
+                (self.state.radial_menus.theme, theme),
+                self.state
+                    .radial_menus
+                    .radius
+                    .max(150.)
+                    .min(((self.viewport_height - 156.) / 2.).min(180.)),
                 self.state.hovered_pie_wedge,
-                theme,
+                &self.overlay_scroll,
                 cx,
             );
             root = root.child(
                 div()
                     .id("pie-modal-backdrop")
+                    .track_focus(&self.overlay_focus)
+                    .occlude()
                     .absolute()
                     .inset_0()
                     .bg(gpui::rgba(0x0000_0094))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.show_pie_overlay = false;
-                        cx.notify();
-                    }))
+                    .on_click(cx.listener(|this, _, window, cx| this.close_pie_preview(window, cx)))
                     .child(pie),
             );
         }

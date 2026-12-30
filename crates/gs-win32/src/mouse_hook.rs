@@ -16,7 +16,7 @@ pub struct MouseHookConfig {
     pub enabled: bool,
     /// Mouse button that initiates gesture drawing (default: Right).
     pub trigger_button: MouseButton,
-    /// Minimum Euclidean drag distance (px) before suppressing click replay and starting gesture capture.
+    /// Minimum logical drag distance before suppressing click replay and starting gesture capture.
     pub drag_threshold_px: i32,
     /// Enable hold-trigger + Left click rocker back gesture.
     pub rocker_enabled: bool,
@@ -163,6 +163,7 @@ enum Phase {
     PendingDown {
         start: Point2,
         started_ms: i64,
+        threshold_px: i64,
     },
     Dragging {
         started_ms: i64,
@@ -178,8 +179,22 @@ enum Phase {
 
 const WHEEL_DETENT: i32 = 120;
 const MOVE_COALESCE_LOGICAL_PX: i32 = 4; // >= 4 DIP filters 1kHz–8kHz sensor micro-jitter
-const DESKTOP_DRAG_FLOOR_LOGICAL_PX: i32 = 14; // shields rapid Desktop/icon right-clicks from flick drags
+const CLICK_JITTER_FLOOR_LOGICAL_PX: i32 = 14;
 const UIPI_GRACE_MS: i64 = 40;
+
+impl MouseHookConfig {
+    #[cfg(any(windows, test))]
+    pub(crate) fn for_press(mut self, smart_passthrough: bool, executable: &str) -> Self {
+        if smart_passthrough
+            && self.trigger_button == MouseButton::Right
+            && self.drag_threshold_px == Self::default().drag_threshold_px
+            && crate::window::is_daily_app(executable)
+        {
+            self.drag_threshold_px = CLICK_JITTER_FLOOR_LOGICAL_PX;
+        }
+        self
+    }
+}
 
 #[inline]
 const fn scaled_px(logical_px: i32, dpi_scale_pct: u16) -> i64 {
@@ -201,7 +216,6 @@ pub struct MouseHookMachine {
     wheel_accum: i32,
     active_dpi_pct: u16,
     active_injected_source: bool,
-    active_desktop_surface: bool,
     active_wheel_allowed: bool,
     polled_trigger_down: bool,
 }
@@ -216,7 +230,6 @@ impl MouseHookMachine {
             wheel_accum: 0,
             active_dpi_pct: 100,
             active_injected_source: false,
-            active_desktop_surface: false,
             active_wheel_allowed: false,
             polled_trigger_down: false,
         }
@@ -233,7 +246,6 @@ impl MouseHookMachine {
         self.wheel_accum = 0;
         self.active_dpi_pct = 100;
         self.active_injected_source = false;
-        self.active_desktop_surface = false;
         self.active_wheel_allowed = false;
         self.polled_trigger_down = false;
     }
@@ -322,11 +334,16 @@ impl MouseHookMachine {
                 self.wheel_accum = 0;
                 self.active_dpi_pct = dpi_scale_pct.clamp(100, 400);
                 self.active_injected_source = injected_source;
-                self.active_desktop_surface = desktop_surface;
                 self.active_wheel_allowed = wheel_allowed;
+                // Only the press has a window probe. Keep its threshold and DPI for the whole click.
+                let mut threshold = cfg.drag_threshold_px.clamp(3, 40);
+                if desktop_surface {
+                    threshold = threshold.max(CLICK_JITTER_FLOOR_LOGICAL_PX);
+                }
                 self.phase = Phase::PendingDown {
                     start: point,
                     started_ms: now_ms,
+                    threshold_px: scaled_px(threshold, self.active_dpi_pct),
                 };
                 HookDecision::SuppressOnly
             }
@@ -335,20 +352,16 @@ impl MouseHookMachine {
                 now_ms,
                 trigger_physically_down,
             } => match self.phase {
-                Phase::PendingDown { start, started_ms } => {
+                Phase::PendingDown {
+                    start,
+                    started_ms,
+                    threshold_px,
+                } => {
                     let dx = i64::from(point.x - start.x);
                     let dy = i64::from(point.y - start.y);
-                    let logical_thresh = if self.active_desktop_surface {
-                        cfg.drag_threshold_px
-                            .clamp(3, 40)
-                            .max(DESKTOP_DRAG_FLOOR_LOGICAL_PX)
-                    } else {
-                        cfg.drag_threshold_px.clamp(3, 40)
-                    };
-                    let thresh = scaled_px(logical_thresh, self.active_dpi_pct);
                     // A negative key poll during jitter cannot replace the matching UP.
                     // Keep the pending click until that event or the watchdog timeout.
-                    if dx * dx + dy * dy < thresh * thresh
+                    if dx * dx + dy * dy < threshold_px * threshold_px
                         && now_ms.saturating_sub(started_ms) <= cfg.watchdog_ms
                     {
                         return HookDecision::PassThrough;
@@ -504,6 +517,100 @@ impl MouseHookMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daily_app_clicks_use_the_threshold_at_press_and_keep_deliberate_drags() {
+        let cfg = MouseHookConfig::default();
+        for exe in [
+            "Weixin.exe",
+            "WeChat.exe",
+            "WeChatAppEx.exe",
+            "QQ.exe",
+            "QQNT.exe",
+            "DingTalk.exe",
+            "DINGTALKGOV.EXE",
+            "WPS.exe",
+            "et.exe",
+            "wpp.exe",
+            "wpspdf.exe",
+            "ds-note-rs.exe",
+            "navicat.exe",
+            "Notepad++.exe",
+            "herdr-app.exe",
+        ] {
+            assert_eq!(cfg.for_press(true, exe).drag_threshold_px, 14, "{exe}");
+            assert_eq!(cfg.for_press(false, exe), cfg);
+        }
+        for exe in [
+            "QQBrowser.exe",
+            "chrome.exe",
+            "notepad.exe",
+            "herdr-core.exe",
+            "mywps.exe",
+            "",
+        ] {
+            assert_eq!(cfg.for_press(true, exe), cfg);
+        }
+        for (trigger_button, drag_threshold_px) in [
+            (MouseButton::Right, 6),
+            (MouseButton::Right, 20),
+            (MouseButton::Middle, 8),
+            (MouseButton::XButton1, 8),
+        ] {
+            let custom = MouseHookConfig {
+                trigger_button,
+                drag_threshold_px,
+                ..cfg
+            };
+            assert_eq!(custom.for_press(true, "wps.exe"), custom);
+        }
+
+        // At 150% DPI the boundary is 21 physical pixels, including on a left-hand monitor.
+        let start = Point2::new(-400, 120);
+        let down = HookInput::TriggerDown {
+            point: start,
+            now_ms: 100,
+            chord_active: false,
+            dpi_scale_pct: 150,
+            injected_source: false,
+            desktop_surface: false,
+            wheel_allowed: false,
+        };
+        let press = cfg.for_press(true, "ds-note-rs.exe");
+        let mut machine = MouseHookMachine::new();
+        let mut drag = |dx| {
+            let point = Point2::new(start.x + dx, start.y);
+            let motion = HookInput::Move {
+                point,
+                now_ms: 150,
+                trigger_physically_down: true,
+            };
+            assert_eq!(
+                machine.handle(down, press, false),
+                HookDecision::SuppressOnly
+            );
+            let moved = machine.handle(motion, cfg, false);
+            let released = machine.handle(HookInput::TriggerUp { point }, cfg, false);
+            (moved, released)
+        };
+        assert_eq!(
+            drag(20),
+            (
+                HookDecision::PassThrough,
+                HookDecision::ReplayClickAndSuppress {
+                    button: MouseButton::Right,
+                    point: start,
+                }
+            )
+        );
+        assert!(matches!(
+            drag(21),
+            (
+                HookDecision::StartDrag { .. },
+                HookDecision::FinishDragAndSuppress { .. }
+            )
+        ));
+    }
 
     #[test]
     fn desktop_click_survives_noise_and_lost_releases() {

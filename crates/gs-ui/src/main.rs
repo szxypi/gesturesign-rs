@@ -17,7 +17,7 @@ use gpui::{
     prelude::*, px, size,
 };
 use gs_core::TipTapContact;
-use gs_daemon::CaptureMode;
+use gs_daemon::{CaptureMode, service::MousePreview};
 use gs_win32::{
     IpcCommand, RawInputEvent, Win32Actuator, ensure_process_dpi_aware, hide_trail_overlay,
     monitor_metrics_at, monotonic_ms, replay_mouse_click, reset_mouse_hook_state,
@@ -102,6 +102,7 @@ fn open_or_activate_main_window(cx: &mut App, shell_entity: &Entity<GestureSignS
                 ..Default::default()
             }),
             focus: true,
+            window_min_size: Some(size(px(720.0), px(520.0))),
             app_id: Some("gesturesign-rs".to_owned()),
             ..Default::default()
         },
@@ -160,42 +161,49 @@ fn render_mouse_trail_hud(state: &mut UiState, tail: gs_core::Point2) {
         hide_trail_overlay();
         return;
     }
-    let Some(first_stroke) = state.daemon.capture.strokes.first() else {
+    let daemon = &mut state.daemon;
+    let Some(pts) = daemon.capture.strokes.first_mut() else {
         hide_trail_overlay();
         return;
     };
-    let mut pts = Vec::with_capacity(first_stroke.len() + 1);
-    pts.extend_from_slice(first_stroke);
-    if pts.last().copied() != Some(tail) {
+    // Include the unsampled tip for this frame only. Keep it out of the final gesture.
+    let temporary_tip = pts.last().copied() != Some(tail);
+    if temporary_tip {
         pts.push(tail);
     }
     let label = if state.config.show_gesture_action_hint {
-        let fallback = gs_core::WindowContext::default();
-        let win = state.active_mouse_window.as_ref().unwrap_or(&fallback);
-        state
-            .daemon
-            .preview_mouse_gesture(std::slice::from_ref(&pts), win)
+        let preview = state.mouse_preview.get_or_insert_with(|| {
+            let fallback = gs_core::WindowContext::default();
+            let win = state.active_mouse_window.as_ref().unwrap_or(&fallback);
+            MousePreview::new(&daemon.apps, win)
+        });
+        preview
+            .recognize(
+                &mut daemon.gestures,
+                std::slice::from_ref(pts),
+                &daemon.config,
+                daemon.capture.mode,
+            )
             .map(|(g, act)| match act {
-                Some(a) => format!("{g} · {a}"),
+                Some(a) => format!("{g}    {a}"),
                 None => g,
             })
     } else {
         None
     };
-    let argb = if state.config.show_mouse_trail {
-        parse_trail_argb(&state.config.visual_feedback_color)
-    } else if label.is_some() {
-        0
+    if state.config.show_mouse_trail || label.is_some() {
+        let argb = if state.config.show_mouse_trail {
+            parse_trail_argb(&state.config.visual_feedback_color)
+        } else {
+            0
+        };
+        update_trail_overlay(pts, argb, state.config.visual_feedback_width, label.as_deref());
     } else {
         hide_trail_overlay();
-        return;
-    };
-    update_trail_overlay(
-        &pts,
-        argb,
-        state.config.visual_feedback_width,
-        label.as_deref(),
-    );
+    }
+    if temporary_tip {
+        pts.pop();
+    }
 }
 
 fn has_valid_mouse_span(
@@ -220,6 +228,30 @@ fn has_valid_mouse_span(
     let dy = i64::from(max_y - min_y);
     let min_span = i64::from(scale_logical_px(drag_threshold_px.clamp(3, 40), dpi_scale_pct));
     dx * dx + dy * dy >= min_span * min_span
+}
+
+#[cfg(all(test, not(windows)))]
+#[test]
+fn preview_tip_is_never_committed_to_the_mouse_capture() {
+    use gs_core::{MouseButton, Point2};
+
+    let mut state = UiState::load();
+    state.config.show_mouse_trail = false;
+    state.config.show_gesture_action_hint = true;
+    let start = Point2::new(0, 0);
+    let sample = Point2::new(100, 0);
+    let capture = &mut state.daemon.capture;
+    capture.min_point_distance = 8;
+    assert!(capture.begin_mouse(MouseButton::Right, start, 0));
+    assert!(capture.push_mouse_point(sample, 10));
+    render_mouse_trail_hud(&mut state, sample);
+    render_mouse_trail_hud(&mut state, Point2::new(101, 0));
+    state.daemon.capture.mode = CaptureMode::UserDisabled;
+    render_mouse_trail_hud(&mut state, Point2::new(102, 0));
+    assert_eq!(
+        state.daemon.capture.finish_mouse(MouseButton::Right),
+        Some(vec![vec![start, sample]])
+    );
 }
 
 fn flush_moved_batch(
@@ -298,6 +330,7 @@ fn handle_raw_input_single(
                     // Allow the first segment to paint even if the pointer then stops.
                     *last_hud_ms = -1;
                     let dpi_pct = monitor_metrics_at(point.x, point.y).dpi_scale_pct;
+                    shell.state.mouse_preview = None;
                     shell.state.active_mouse_window = Some(window_context_at_point(point.x, point.y));
                     shell
                         .state
@@ -317,6 +350,7 @@ fn handle_raw_input_single(
             }
             RawInputEvent::MouseUp { button, point } => {
                 hide_trail_overlay();
+                shell.state.mouse_preview = None;
                 let win_opt = shell.state.active_mouse_window.take();
                 let dpi_pct = shell.state.daemon.capture.dpi_scale_pct;
                 let drag_thresh = shell.state.config.mouse_drag_threshold;
@@ -346,7 +380,7 @@ fn handle_raw_input_single(
             }
             RawInputEvent::MouseRockerBack { point } => {
                 hide_trail_overlay();
-                shell.state.daemon.capture.cancel();
+                shell.state.cancel_mouse_capture();
                 let win = shell
                     .state
                     .active_mouse_window
@@ -363,7 +397,7 @@ fn handle_raw_input_single(
             }
             RawInputEvent::MouseWheelStep { up, point } => {
                 hide_trail_overlay();
-                shell.state.daemon.capture.cancel();
+                shell.state.cancel_mouse_capture();
                 let win = shell
                     .state
                     .active_mouse_window
@@ -381,7 +415,7 @@ fn handle_raw_input_single(
             RawInputEvent::MouseCancel => {
                 hide_trail_overlay();
                 shell.state.active_mouse_window = None;
-                shell.state.daemon.capture.cancel();
+                shell.state.cancel_mouse_capture();
             }
             RawInputEvent::GlobalHotkey { .. } => {
                 pie_popup::show(shell, PieTarget::capture(), true, cx);
@@ -457,7 +491,7 @@ fn handle_ipc_command(
             IpcCommand::RecoverInput => {
                 reset_mouse_hook_state();
                 hide_trail_overlay();
-                shell.state.daemon.capture.cancel();
+                shell.state.cancel_mouse_capture();
                 shell.state.daemon.tiptap.reset();
             }
             IpcCommand::Exit => {}
@@ -506,7 +540,7 @@ fn handle_tray_command(
             reset_mouse_hook_state();
             hide_trail_overlay();
             shell_entity.update(cx, |shell, cx| {
-                shell.state.daemon.capture.cancel();
+                shell.state.cancel_mouse_capture();
                 shell.state.daemon.tiptap.reset();
                 shell.state.status_banner = Some("已重置输入捕获状态".into());
                 cx.notify();

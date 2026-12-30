@@ -1,28 +1,28 @@
-//! Shared Fluent-styled GPUI UI primitives with strict `>= 14px` typographic floor.
+//! Shared layout, actions, selection and status controls.
 
 use crate::theme::GsTheme;
+use crate::widgets::scroll::focus_target;
 use gpui::{AnyElement, BoxShadow, Div, Rgba, Stateful, div, hsla, point, prelude::*, px};
 
 /// Creates a primary elevated surface panel with soft directional shadow and hairline border.
 #[must_use]
 pub fn card(theme: GsTheme) -> Div {
-    let shadow_alpha = if theme.is_dark { 0.28 } else { 0.07 };
+    let shadow_alpha = if theme.is_dark { 0.18 } else { 0.05 };
     div()
-        .p(px(16.0))
+        .p(px(20.0))
         .rounded(px(12.0))
         .bg(theme.card)
         .border_1()
         .border_color(theme.border)
         .shadow(vec![BoxShadow {
             color: hsla(0.61, 0.35, 0.04, shadow_alpha),
-            offset: point(px(0.0), px(4.0)),
-            blur_radius: px(14.0),
+            offset: point(px(0.0), px(2.0)),
+            blur_radius: px(8.0),
             spread_radius: px(0.0),
             inset: false,
         }])
 }
 
-/// Creates a clickable primary or subtle secondary button (`>= 14.5px` body text).
 #[must_use]
 pub fn action_btn(
     id: impl Into<gpui::ElementId>,
@@ -30,32 +30,73 @@ pub fn action_btn(
     primary: bool,
     theme: GsTheme,
 ) -> Stateful<Div> {
-    let bg = if primary { theme.accent_soft } else { theme.surface };
-    let border = if primary { theme.accent } else { theme.border };
-    div()
-        .id(id)
-        .px(px(14.0))
+    let label = label.into();
+    focus_target(id)
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .focus_visible(|s| {
+            s.border_color(theme.text).shadow(vec![BoxShadow {
+                color: theme.text.into(),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(1.),
+                inset: false,
+            }])
+        })
+        .px(px(12.0))
         .py(px(theme.control_pad_y()))
-        .rounded(px(8.0))
-        .bg(bg)
+        .rounded(px(7.0))
+        .bg(if primary { theme.accent } else { theme.card })
         .border_1()
-        .border_color(border)
+        .border_color(if primary { theme.accent } else { theme.border })
         .text_size(px(theme.body_px()))
         .font_weight(if primary {
             gpui::FontWeight::SEMIBOLD
         } else {
             gpui::FontWeight::MEDIUM
         })
-        .text_color(theme.text)
+        .text_color(if primary {
+            theme.on_accent()
+        } else {
+            theme.text
+        })
         .cursor_pointer()
-        .hover(|s| s.bg(theme.card_hover).border_color(theme.accent))
-        .active(|s| s.bg(theme.accent_soft))
+        .hover(|s| {
+            if primary {
+                s.opacity(0.90)
+            } else {
+                s.bg(theme.card_hover).border_color(theme.accent)
+            }
+        })
+        .active(|s| s.opacity(0.78))
         .flex()
         .flex_shrink_0()
         .whitespace_nowrap()
         .items_center()
         .justify_center()
-        .child(label.into())
+        .child(label)
+}
+
+/// A selection within a filter or setting. Reserve solid fills for the main action.
+pub fn choice(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<String>,
+    selected: bool,
+    theme: GsTheme,
+) -> Stateful<Div> {
+    action_btn(id, label, false, theme)
+        .aria_toggled(if selected {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .bg(if selected {
+            theme.accent_soft
+        } else {
+            theme.card
+        })
+        .border_color(if selected { theme.accent } else { theme.border })
+        .text_color(if selected { theme.accent } else { theme.text })
 }
 
 /// Creates a destructive / danger button with semantic danger tint & clear hover cue.
@@ -65,37 +106,22 @@ pub fn danger_btn(
     label: impl Into<String>,
     theme: GsTheme,
 ) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px(px(13.0))
-        .py(px(theme.control_pad_y()))
-        .rounded(px(8.0))
-        .bg(theme.surface)
-        .border_1()
-        .border_color(theme.danger)
-        .text_size(px(theme.body_px()))
-        .font_weight(gpui::FontWeight::MEDIUM)
+    action_btn(id, label, false, theme)
         .text_color(theme.danger)
-        .cursor_pointer()
-        .hover(|s| s.bg(theme.card_hover))
-        .flex()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .items_center()
-        .justify_center()
-        .child(label.into())
+        .border_color(theme.card)
 }
 
-/// Creates a status/category pill badge (`>= 14.0px` accessible label).
 #[must_use]
 pub fn badge(text: impl Into<String>, color: Rgba, theme: GsTheme) -> AnyElement {
     div()
-        .px(px(10.0))
-        .py(px(3.0))
-        .rounded(px(999.0))
-        .bg(theme.surface)
-        .border_1()
-        .border_color(color)
+        .px(px(6.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .bg(if color == theme.accent {
+            theme.accent_soft
+        } else {
+            theme.surface
+        })
         .flex_shrink_0()
         .whitespace_nowrap()
         .text_size(px(theme.meta_px()))
@@ -105,7 +131,6 @@ pub fn badge(text: impl Into<String>, color: Rgba, theme: GsTheme) -> AnyElement
         .into_any_element()
 }
 
-/// Renders a labeled boolean switch row (`14.5px` title + `14.0px` description).
 #[must_use]
 pub fn toggle_row(
     id: impl Into<gpui::ElementId>,
@@ -114,17 +139,27 @@ pub fn toggle_row(
     enabled: bool,
     theme: GsTheme,
 ) -> Stateful<Div> {
-    let pill_bg = if enabled { theme.accent } else { theme.border };
+    let title = title.into();
+    let subtitle = subtitle.into();
+    let pill_bg = if enabled { theme.accent } else { theme.muted };
     let knob_offset = if enabled { 22.0 } else { 3.0 };
-    div()
-        .id(id)
+    focus_target(id)
+        .role(gpui::Role::Switch)
+        .aria_label(title.clone())
+        .aria_description(subtitle.clone())
+        .aria_toggled(if enabled {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .focus_visible(|s| s.border_color(theme.accent))
         .min_w(px(260.0))
         .px(px(14.0))
         .py(px(12.0))
         .rounded(px(10.0))
-        .bg(theme.surface)
+        .bg(theme.card)
         .border_1()
-        .border_color(if enabled { theme.accent } else { theme.border })
+        .border_color(theme.border)
         .flex()
         .items_center()
         .justify_between()
@@ -143,13 +178,13 @@ pub fn toggle_row(
                         .text_size(px(theme.body_px()))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text)
-                        .child(title.into()),
+                        .child(title),
                 )
                 .child(
                     div()
                         .text_size(px(theme.meta_px()))
                         .text_color(theme.muted)
-                        .child(subtitle.into()),
+                        .child(subtitle),
                 ),
         )
         .child(
@@ -173,7 +208,6 @@ pub fn toggle_row(
         )
 }
 
-/// Section header with clear typographic hierarchy (`21px` title + `14px` subtitle).
 #[must_use]
 pub fn section_header(
     title: impl Into<String>,
@@ -181,6 +215,8 @@ pub fn section_header(
     theme: GsTheme,
 ) -> AnyElement {
     div()
+        .min_w(px(0.0))
+        .max_w_full()
         .flex()
         .flex_col()
         .gap(px(4.0))
@@ -200,7 +236,6 @@ pub fn section_header(
         .into_any_element()
 }
 
-/// Informative empty state panel teaching next action (`>= 14px` typography).
 #[must_use]
 pub fn empty_state(
     title: impl Into<String>,

@@ -4,6 +4,7 @@ use crate::WindowState;
 use crate::shell::GestureSignShell;
 use crate::theme::GsTheme;
 use crate::widgets::pie_overlay::{PieHost, execute_pie_item, pie_size, render_pie_widget};
+use crate::widgets::scroll::{ScrollArea, reveal_focus};
 use gpui::{
     Bounds, Context, DisplayId, Entity, FocusHandle, KeyDownEvent, Pixels, Point, Window,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, prelude::*,
@@ -21,6 +22,7 @@ struct PiePopup {
     radius: f32,
     ui_theme: GsTheme,
     hovered: Option<usize>,
+    scroll: ScrollArea,
 }
 
 fn popup_bounds(work: Bounds<Pixels>, center: Point<Pixels>, side: Pixels) -> Bounds<Pixels> {
@@ -69,7 +71,7 @@ pub(crate) fn show(
     };
     let theme = store.theme;
     let max_radius = (f32::from(work.size.width.min(work.size.height)) - 132.0) / 2.0;
-    let radius = store.radius.min(max_radius);
+    let radius = store.radius.max(150.).min(max_radius.max(0.));
     let bounds = popup_bounds(work, center, px(pie_size(radius)));
     let ui_theme = shell.state.theme();
     let entity = cx.entity();
@@ -106,6 +108,7 @@ pub(crate) fn show(
                     radius,
                     ui_theme,
                     hovered: None,
+                    scroll: ScrollArea::default(),
                 }
             })
         },
@@ -142,6 +145,10 @@ impl PiePopup {
 }
 
 impl PieHost for PiePopup {
+    fn close(&mut self, window: &mut Window, _: &mut Context<Self>) {
+        self.dismiss(window);
+    }
+
     fn hover(&mut self, index: Option<usize>) {
         self.hovered = index;
     }
@@ -151,6 +158,8 @@ impl PieHost for PiePopup {
             self.menu.name.clone_from(&item.name);
             self.menu.items.clone_from(&item.children);
             self.hovered = None;
+            self.scroll.reset();
+            self.focus.focus(window, cx);
             return;
         }
         window.remove_window();
@@ -173,30 +182,66 @@ impl Render for PiePopup {
         div()
             .id("pie-popup")
             .size_full()
+            .font_family("Microsoft YaHei UI")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|popup, event: &KeyDownEvent, window, _| {
+            .on_key_down(cx.listener(|popup, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     popup.dismiss(window);
+                } else if event.keystroke.key == "tab" {
+                    if event.keystroke.modifiers.shift {
+                        window.focus_prev(cx)
+                    } else {
+                        window.focus_next(cx)
+                    }
+                    reveal_focus(window, cx);
+                    cx.stop_propagation();
                 }
             }))
             .on_click(cx.listener(|popup, _, window, _| popup.dismiss(window)))
             .child(render_pie_widget(
                 "pie-popup-menu",
                 &self.menu,
-                self.theme,
+                (self.theme, self.ui_theme),
                 self.radius,
                 self.hovered,
-                self.ui_theme,
+                &self.scroll,
                 cx,
             ))
     }
 }
 
 #[test]
+fn pie_descriptions_distinguish_bare_schemes_from_urls() {
+    use crate::widgets::pie_overlay::pie_item_description;
+
+    let mut store = gs_core::RadialMenuStore::default();
+    let item = store.menus[0]
+        .items
+        .iter_mut()
+        .find(|it| it.kind == PieItemKind::Uri)
+        .unwrap();
+    for scheme in ["https://", " http:// "] {
+        item.data = scheme.into();
+        assert_eq!(pie_item_description(item, false), "打开默认浏览器");
+        assert_eq!(pie_item_description(item, true), "打开默认浏览器");
+        assert_eq!(item.data, scheme);
+    }
+    item.data = "https://example.org/path".into();
+    assert_eq!(pie_item_description(item, false), item.data);
+    assert!(pie_item_description(item, true).ends_with(&item.data));
+    item.kind = PieItemKind::Macro;
+    item.data = "https://".into();
+    assert_eq!(pie_item_description(item, false), item.data);
+}
+
+#[test]
 fn popup_stays_inside_secondary_monitor_work_area() {
     let work = Bounds::new(point(px(-1280.), px(-100.)), size(px(1280.), px(960.)));
     let side = px(pie_size(148.));
-    assert_eq!(popup_bounds(work, work.center(), side).center(), work.center());
+    assert_eq!(
+        popup_bounds(work, work.center(), side).center(),
+        work.center()
+    );
     assert_eq!(popup_bounds(work, work.origin, side).origin, work.origin);
     let bottom_right = popup_bounds(work, point(px(0.), px(900.)), side);
     assert_eq!(bottom_right.right(), work.right());

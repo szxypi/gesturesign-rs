@@ -1,6 +1,7 @@
 //! Curated Action Library & one-click preset installer.
 
-use crate::pages::common::{action_btn, badge, card, section_header};
+use crate::pages::actions_commands::{command_preview, command_summary};
+use crate::pages::common::{action_btn, card, section_header};
 use crate::shell::GestureSignShell;
 use gpui::{AnyElement, Context, div, prelude::*, px};
 use gs_core::{Action, CommandSpec};
@@ -91,85 +92,139 @@ const PRESETS: &[PresetEntry] = &[
 pub fn render(shell: &GestureSignShell, cx: &mut Context<GestureSignShell>) -> AnyElement {
     let state = &shell.state;
     let theme = state.theme();
-    let target_app = state
-        .apps
-        .rules
-        .get(state.selected_app_idx)
-        .map_or("全局动作", |r| r.name.as_str());
+    let target = state.apps.rules.get(state.selected_app_idx);
+    let target_app = target.map_or("全局动作", |r| r.name.as_str());
 
-    let mut cards = div().flex().flex_wrap().gap(px(12.0));
+    let mut cards = card(theme).py(px(8.)).flex().flex_col();
     for (idx, preset) in PRESETS.iter().enumerate() {
+        let thumb = state
+            .gestures
+            .gestures()
+            .iter()
+            .find(|g| g.name == preset.gesture)
+            .and_then(|g| g.point_patterns.first());
+        let command = CommandSpec {
+            name: preset.title.into(),
+            plugin_class: preset.plugin.legacy_class_name().into(),
+            plugin_filename: "GestureSign.CorePlugins.dll".into(),
+            command_settings: preset.settings.into(),
+            is_enabled: true,
+        };
+        let title = preset
+            .title
+            .split_once('：')
+            .map_or(preset.title, |(_, label)| label);
+        let title = title.split_once(" (").map_or(title, |(label, _)| label);
+        let conflict = target.and_then(|app| {
+            app.actions
+                .iter()
+                .find(|a| a.is_enabled && a.gesture_name == preset.gesture)
+        });
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(if shell.compact { 10. } else { 16. }))
+            .py(px(12.))
+            .border_color(theme.border)
+            .when(idx > 0, |el| el.border_t_1());
+        if let Some(pat) = thumb {
+            row = row.child(crate::widgets::gesture_canvas::render_gesture_thumbnail(
+                pat, 64., 44., theme, false,
+            ));
+        } else {
+            row = row.child(
+                div()
+                    .w(px(64.))
+                    .flex_shrink_0()
+                    .text_color(theme.warning)
+                    .text_size(px(theme.meta_px()))
+                    .child("缺模板"),
+            );
+        }
         cards = cards.child(
-            card(theme)
-                .w(px(290.0))
-                .flex()
-                .flex_col()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
+            row.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+                    .child(
+                        div()
+                            .text_size(px(theme.meta_px()))
+                            .text_color(theme.muted)
+                            .child(format!("{}    {}", preset.category, preset.gesture)),
+                    )
+                    .when(shell.compact, |el| {
+                        el.child(
                             div()
-                                .text_size(px(theme.subhead_px()))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .child(preset.title),
+                                .text_size(px(theme.meta_px()))
+                                .text_color(theme.accent)
+                                .child(command_summary(&command)),
                         )
-                        .child(badge(preset.category, theme.accent, theme)),
-                )
-                .child(
+                    })
+                    .when_some(conflict, |el, act| {
+                        el.child(
+                            div()
+                                .text_size(px(theme.meta_px()))
+                                .text_color(theme.warning)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(format!("添加后优先于「{}」", act.name)),
+                        )
+                    }),
+            )
+            .when(!shell.compact, |el| {
+                el.child(
                     div()
-                        .text_size(px(theme.meta_px()))
-                        .text_color(theme.muted)
-                        .child(format!("默认鼠标手势：{}", preset.gesture)),
+                        .w(px(if theme.large_controls { 286. } else { 250. }))
+                        .flex_shrink_0()
+                        .child(command_preview(&command, theme)),
                 )
-                .child(
-                    action_btn(("lib-install", idx), format!("添加到 {target_app}"), true, theme)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(app) =
-                                this.state.apps.rules.get_mut(this.state.selected_app_idx)
-                            {
-                                app.actions.insert(
-                                    0,
-                                    Action {
-                                        name: preset.title.into(),
-                                        gesture_name: preset.gesture.into(),
-                                        condition: String::new(),
-                                        is_enabled: true,
-                                        activate_window: None,
-                                        commands: vec![CommandSpec {
-                                            name: preset.title.into(),
-                                            plugin_class: preset.plugin.legacy_class_name().into(),
-                                            plugin_filename: "GestureSign.CorePlugins.dll".into(),
-                                            command_settings: preset.settings.into(),
-                                            is_enabled: true,
-                                        }],
-                                        continuous_gesture: None,
-                                        ignored_devices: 0,
-                                    },
-                                );
-                                let app_name = app.name.clone();
-                                this.state.sync_apps();
-                                this.state.status_banner =
-                                    Some(format!("已将「{}」添加到 {app_name}", preset.title));
-                            }
-                            cx.notify();
-                        })),
-                ),
+            })
+            .child(
+                action_btn(("lib-install", idx), "添加动作", false, theme)
+                    .aria_description(format!("{}，添加到 {target_app}", preset.title))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(app) =
+                            this.state.apps.rules.get_mut(this.state.selected_app_idx)
+                        {
+                            app.actions.insert(
+                                0,
+                                Action {
+                                    name: preset.title.into(),
+                                    gesture_name: preset.gesture.into(),
+                                    condition: String::new(),
+                                    is_enabled: true,
+                                    activate_window: None,
+                                    commands: vec![command.clone()],
+                                    continuous_gesture: None,
+                                    ignored_devices: 0,
+                                },
+                            );
+                            let app_name = app.name.clone();
+                            this.state.select_action(0);
+                            this.state.search_query.clear();
+                            this.action_scroll.reset();
+                            this.state.sync_apps();
+                            this.state.status_banner =
+                                Some(format!("已将「{}」添加到 {app_name}", preset.title));
+                        }
+                        cx.notify();
+                    })),
+            ),
         );
     }
 
     div()
         .flex()
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(20.0))
         .child(section_header(
-            "常用动作模板库",
-            format!("一键安装预设鼠标手势动作到「{target_app}」"),
+            "动作模板",
+            format!("添加到「{target_app}」。如需更换应用，请先在动作规则中选择。"),
             theme,
         ))
         .child(cards)

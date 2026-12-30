@@ -2042,6 +2042,7 @@ dependencies = [
  "base64 0.22.1",
  "gpui",
  "gpui_platform",
+ "gs-widgets",
  "hex",
  "sha2 0.10.9",
  "tempfile",
@@ -2068,11 +2069,19 @@ dependencies = [
  "gs-daemon",
  "gs-i18n",
  "gs-plugins",
+ "gs-widgets",
  "gs-win32",
  "parking_lot",
  "serde",
  "serde_json",
  "tray-icon",
+]
+
+[[package]]
+name = "gs-widgets"
+version = "2.0.11"
+dependencies = [
+ "gpui",
 ]
 
 [[package]]

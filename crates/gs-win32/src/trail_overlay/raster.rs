@@ -58,70 +58,116 @@ pub(super) struct Pen {
 pub(super) struct TrailRaster {
     previous: Option<(OverlayLayout, Pen)>,
     points: Vec<Point2>,
+    // Replaced tips can only make this bound wider than the current trail.
+    stroke_bounds: Rect,
+    // Conservative horizontal spans touched by the trail or GDI hint on each row.
+    painted_rows: Vec<(i32, i32)>,
 }
 
 pub(super) struct Update {
     pub dirty: Rect,
     pub full: bool,
     pub paint_pill: bool,
+    pub pill_off_trail: bool,
+}
+
+// Grow in larger steps for typical drags. Use finer steps for small hints
+// and large desktop spans where a full upload touches many more pixels.
+fn bucket_dim(v: i32, limit: i32) -> i32 {
+    let step = if v <= 256 || v > 1536 { 256 } else { 512 };
+    ((v + step - 1) / step * step).min(limit)
+}
+
+pub(super) fn bitmap_capacity(
+    current: (i32, i32),
+    required: (i32, i32),
+    visible: bool,
+) -> (i32, i32) {
+    // Reuse up to 8 MiB between gestures. Larger strokes can still use the
+    // full surface, but do not retain its unused area for the next drag.
+    const MAX_CACHED_PIXELS: i32 = 2048 * 1024;
+    let width = current.0.max(required.0);
+    let height = current.1.max(required.1);
+    if width * height <= MAX_CACHED_PIXELS {
+        (width, height)
+    } else if visible && width == current.0 && height == current.1 {
+        current
+    } else {
+        required
+    }
 }
 
 impl TrailRaster {
     pub fn reset(&mut self) {
+        self.painted_rows.clear();
+        self.hide();
+    }
+
+    pub fn hide(&mut self) {
         self.previous = None;
         self.points.clear();
     }
 
-    // Keep the window fixed within each allocation bucket. Leave the extra space
-    // on the side the pointer is moving towards, including left/up drags.
+    // A large retained bitmap need not become a large layered window.
+    // Resize only when the stroke or its label would leave the viewport.
     pub fn viewport(
         &self,
-        mut layout: OverlayLayout,
+        layout: OverlayLayout,
         mon: &DisplayMetrics,
+        start: Point2,
         tail: Point2,
-        stride: i32,
-        rows: i32,
     ) -> OverlayLayout {
         let (vl, vt, vr, vb) = mon.virtual_rect;
-        let width = stride.min(vr - vl);
-        let height = rows.min(vb - vt);
         let x = layout.origin_x;
         let y = layout.origin_y;
-        let (ox, oy) = if let Some((prev, _)) = self.previous
-            && prev.width == width
-            && prev.height == height
+        let mut view = if let Some((prev, _)) = self.previous
             && prev.origin_x >= vl
             && prev.origin_y >= vt
-            && prev.origin_x + width <= vr
-            && prev.origin_y + height <= vb
+            && prev.origin_x + prev.width <= vr
+            && prev.origin_y + prev.height <= vb
             && prev.origin_x <= x
             && prev.origin_y <= y
-            && prev.origin_x + width >= x + layout.width
-            && prev.origin_y + height >= y + layout.height
+            && prev.origin_x + prev.width >= x + layout.width
+            && prev.origin_y + prev.height >= y + layout.height
         {
-            (prev.origin_x, prev.origin_y)
+            prev
         } else {
-            let left = if tail.x < x + layout.width / 2 {
-                x + layout.width - width
+            // When resizing, grow both axes with some headroom so a diagonal
+            // doesn't require two full uploads just a few samples apart.
+            let reserve = if self.previous.is_some() { 64 } else { 0 };
+            let width =
+                bucket_dim((layout.width + reserve).max(512), super::MAX_SURFACE_W).min(vr - vl);
+            let height = bucket_dim(layout.height + reserve, super::MAX_SURFACE_H).min(vb - vt);
+            // Leave space behind the starting point for the centered hint.
+            let margin = if self.previous.is_none() && layout.pill_rect.is_none() {
+                let extra = super::MIN_HINT_WIDTH * 0.5 - super::TRAIL_PADDING;
+                (extra * mon.dpi_scale).round() as i32 + 8
             } else {
-                x
+                0
             };
-            let top = if tail.y < y + layout.height / 2 {
-                y + layout.height - height
+            let spare = width - layout.width;
+            let left = match tail.x.cmp(&start.x) {
+                std::cmp::Ordering::Less => x - spare + margin.min(spare / 2),
+                std::cmp::Ordering::Equal => x - spare / 2,
+                std::cmp::Ordering::Greater => x - margin.min(spare / 2),
+            };
+            let top = if tail.y < start.y {
+                y + layout.height - height + margin.min((height - layout.height) / 2)
             } else {
                 y
             };
-            (left.clamp(vl, vr - width), top.clamp(vt, vb - height))
+            OverlayLayout {
+                origin_x: left.clamp(vl, vr - width),
+                origin_y: top.clamp(vt, vb - height),
+                width,
+                height,
+                pill_rect: None,
+            }
         };
-        if let Some((px, py, _, _)) = &mut layout.pill_rect {
-            *px += x - ox;
-            *py += y - oy;
-        }
-        layout.origin_x = ox;
-        layout.origin_y = oy;
-        layout.width = width;
-        layout.height = height;
-        layout
+        view.pill_rect = layout
+            .pill_rect
+            .map(|(px, py, w, h)| (px + x - view.origin_x, py + y - view.origin_y, w, h));
+        view
     }
 
     pub fn paint(
@@ -138,7 +184,13 @@ impl TrailRaster {
             bottom: layout.height,
             ..Rect::default()
         };
+        // Clear a fresh DIB once. The same DIB may serve many gestures.
+        if self.painted_rows.is_empty() {
+            self.painted_rows
+                .resize(pixels.len() / stride as usize, (0, stride));
+        }
         let mut canvas = Canvas {
+            painted_rows: &mut self.painted_rows,
             pixels,
             stride,
             layout,
@@ -168,7 +220,9 @@ impl TrailRaster {
                 dirty.include(tip);
             }
             if pen.argb >> 24 != 0 {
-                dirty.include(canvas.draw(&points[keep - 1..], bounds));
+                let added = canvas.draw(&points[keep - 1..], bounds);
+                self.stroke_bounds.include(added);
+                dirty.include(added);
             }
             if let Some(old) = prev.pill_rect {
                 let rect = Rect::from_pill(old).intersect(bounds);
@@ -176,16 +230,32 @@ impl TrailRaster {
                 {
                     paint_pill = false;
                 } else {
-                    canvas.restore(rect, points);
+                    let underneath: &[Point2] = if self.stroke_bounds.intersect(rect).empty() {
+                        &[]
+                    } else {
+                        points
+                    };
+                    canvas.restore(rect, underneath);
                     dirty.include(rect);
                 }
             }
         } else {
-            canvas.restore(bounds, points);
+            canvas.clear_painted_rows();
+            self.stroke_bounds = if pen.argb >> 24 != 0 {
+                canvas.draw(points, bounds)
+            } else {
+                Rect::default()
+            };
             dirty = bounds;
         }
+        let mut pill_off_trail = false;
         if paint_pill && let Some(pill) = layout.pill_rect {
-            dirty.include(Rect::from_pill(pill).intersect(bounds));
+            let rect = Rect::from_pill(pill).intersect(bounds);
+            pill_off_trail = self.stroke_bounds.intersect(rect).empty();
+            for y in rect.top..rect.bottom {
+                canvas.mark(y, rect.left, rect.right);
+            }
+            dirty.include(rect);
         }
         self.previous = Some((layout, pen));
         self.points.truncate(keep);
@@ -194,11 +264,13 @@ impl TrailRaster {
             dirty,
             full: keep == 0,
             paint_pill,
+            pill_off_trail,
         }
     }
 }
 
 struct Canvas<'a> {
+    painted_rows: &'a mut [(i32, i32)],
     pixels: &'a mut [u32],
     stride: i32,
     layout: OverlayLayout,
@@ -206,6 +278,22 @@ struct Canvas<'a> {
 }
 
 impl Canvas<'_> {
+    fn mark(&mut self, y: i32, left: i32, right: i32) {
+        let span = &mut self.painted_rows[y as usize];
+        span.0 = span.0.min(left);
+        span.1 = span.1.max(right);
+    }
+
+    fn clear_painted_rows(&mut self) {
+        let rows = self.pixels.chunks_exact_mut(self.stride as usize);
+        for (row, span) in rows.zip(self.painted_rows.iter_mut()) {
+            if span.0 < span.1 {
+                row[span.0 as usize..span.1 as usize].fill(0);
+                *span = (self.stride, 0);
+            }
+        }
+    }
+
     fn segment_bounds(&self, a: Point2, b: Point2) -> Rect {
         let pad = self.pen.radius.ceil() as i32 + 2;
         Rect {
@@ -276,6 +364,7 @@ impl Canvas<'_> {
             } else {
                 (area.left, area.right)
             };
+            self.mark(py, left, right);
             for px in left..right {
                 let wx = (px as f32) + 0.5 - x0;
                 let t = if len_sq > 1e-4 {

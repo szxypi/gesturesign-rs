@@ -17,46 +17,48 @@ pub fn render_gesture_thumbnail(
     show_numbers: bool,
 ) -> AnyElement {
     let strokes = pattern.points.clone();
-    let base_stroke = theme.stroke;
-    let card_bg = theme.card;
-    let border = theme.border;
-
+    let showcase = height >= 100.;
     div()
+        .flex_shrink_0()
         .w(px(width))
         .h(px(height))
         .rounded(px(8.0))
-        .bg(card_bg)
-        .border_1()
-        .border_color(border)
+        .when(showcase, |el| el.bg(theme.bg))
         .relative()
         .overflow_hidden()
         .child(
             canvas(
                 move |_bounds, _window, _cx| {},
                 move |bounds, _, window, _cx| {
+                    if showcase {
+                        paint_grid(bounds, theme.stroke, 16., window);
+                    }
                     paint_normalized_strokes(
                         bounds,
                         &strokes,
-                        base_stroke,
-                        2.5,
+                        theme,
+                        if width >= 96. { 3.0 } else { 2.0 },
                         window,
                     );
                 },
             )
             .size_full(),
         )
-        .when(show_numbers && width >= 96.0 && !pattern.points.is_empty(), |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .top(px(4.0))
-                    .left(px(6.0))
-                    .text_size(px(theme.meta_px()))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.muted)
-                    .child(format!("{}F", pattern.points.len())),
-            )
-        })
+        .when(
+            show_numbers && width >= 96.0 && !pattern.points.is_empty(),
+            |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .left(px(6.0))
+                        .text_size(px(theme.meta_px()))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.muted)
+                        .child(format!("{} 指", pattern.points.len())),
+                )
+            },
+        )
         .into_any_element()
 }
 
@@ -64,7 +66,7 @@ pub fn render_gesture_thumbnail(
 pub fn paint_normalized_strokes(
     bounds: Bounds<Pixels>,
     strokes: &[Vec<Point2>],
-    primary: Hsla,
+    theme: GsTheme,
     line_width: f32,
     window: &mut Window,
 ) {
@@ -82,7 +84,11 @@ pub fn paint_normalized_strokes(
         return;
     }
 
-    let pad = 10.0_f32;
+    let pad = if f32::from(bounds.size.width) >= 96. {
+        16.
+    } else {
+        8.
+    };
     let avail_w = (f32::from(bounds.size.width) - pad * 2.0).max(8.0);
     let avail_h = (f32::from(bounds.size.height) - pad * 2.0).max(8.0);
     let src_w = (max_x - min_x).max(1.0);
@@ -91,12 +97,12 @@ pub fn paint_normalized_strokes(
     let ox = f32::from(bounds.origin.x) + pad + (avail_w - src_w * scale) * 0.5;
     let oy = f32::from(bounds.origin.y) + pad + (avail_h - src_h * scale) * 0.5;
 
-    let palette = [
-        primary,
-        hsla(0.78, 0.85, 0.66, 1.0),
-        hsla(0.39, 0.78, 0.54, 1.0),
-        hsla(0.09, 0.90, 0.60, 1.0),
-        hsla(0.92, 0.80, 0.64, 1.0),
+    let palette: [Hsla; 5] = [
+        theme.stroke,
+        theme.success.into(),
+        theme.warning.into(),
+        theme.danger.into(),
+        theme.text.into(),
     ];
 
     for (idx, stroke) in strokes.iter().enumerate() {
@@ -128,10 +134,13 @@ pub fn paint_normalized_strokes(
             // Start marker dot
             let s = map_pt(stroke[0]);
             let r = px((line_width * 1.1).max(3.2));
-            window.paint_quad(gpui::fill(
-                Bounds::new(point(s.x - r, s.y - r), gpui::size(r * 2.0, r * 2.0)),
-                color,
-            ));
+            window.paint_quad(gpui::PaintQuad {
+                corner_radii: r.into(),
+                ..gpui::fill(
+                    Bounds::new(point(s.x - r, s.y - r), gpui::size(r * 2., r * 2.)),
+                    color,
+                )
+            });
             // End directional arrowhead so direction & U-turns remain visually unmistakable
             let end_p = map_pt(stroke[stroke.len() - 1]);
             if let Some(prev_raw) = stroke[..stroke.len() - 1]
@@ -176,39 +185,49 @@ pub fn paint_raw_strokes(
 ) {
     let ox = f32::from(bounds.origin.x);
     let oy = f32::from(bounds.origin.y);
-    let bw = f32::from(bounds.size.width);
-    let bh = f32::from(bounds.size.height);
 
-    // Subtle spatial calibration dots (every 24px)
-    let dot_col = hsla(primary.h, primary.s * 0.3, 0.55, 0.16);
-    let mut gx = 16.0_f32;
-    while gx < bw - 8.0 {
-        let mut gy = 16.0_f32;
-        while gy < bh - 8.0 {
-            window.paint_quad(gpui::fill(
-                Bounds::new(point(px(ox + gx), px(oy + gy)), gpui::size(px(2.0), px(2.0))),
-                dot_col,
-            ));
-            gy += 24.0;
-        }
-        gx += 24.0;
-    }
-
-    let mut all: Vec<&[Point2]> = strokes.iter().map(Vec::as_slice).collect();
-    if !active.is_empty() {
-        all.push(active);
-    }
-    for stroke in all {
+    paint_grid(bounds, primary, 24., window);
+    for stroke in strokes
+        .iter()
+        .map(Vec::as_slice)
+        .chain(std::iter::once(active))
+    {
         if stroke.len() < 2 {
             continue;
         }
         let mut pb = PathBuilder::stroke(px(line_width));
-        pb.move_to(point(px(ox + stroke[0].x as f32), px(oy + stroke[0].y as f32)));
+        pb.move_to(point(
+            px(ox + stroke[0].x as f32),
+            px(oy + stroke[0].y as f32),
+        ));
         for &pt in &stroke[1..] {
             pb.line_to(point(px(ox + pt.x as f32), px(oy + pt.y as f32)));
         }
         if let Ok(path) = pb.build() {
             window.paint_path(path, primary);
         }
+    }
+}
+
+fn paint_grid(bounds: Bounds<Pixels>, primary: Hsla, spacing: f32, window: &mut Window) {
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let bw = f32::from(bounds.size.width);
+    let bh = f32::from(bounds.size.height);
+    let dot_col = hsla(primary.h, primary.s * 0.3, 0.55, 0.16);
+    let mut gx = spacing * 0.5;
+    while gx < bw - 8.0 {
+        let mut gy = spacing * 0.5;
+        while gy < bh - 8.0 {
+            window.paint_quad(gpui::fill(
+                Bounds::new(
+                    point(px(ox + gx), px(oy + gy)),
+                    gpui::size(px(2.0), px(2.0)),
+                ),
+                dot_col,
+            ));
+            gy += spacing;
+        }
+        gx += spacing;
     }
 }

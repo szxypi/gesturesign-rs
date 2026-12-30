@@ -1,256 +1,228 @@
 //! Multi-stage matching, reusable scratch buffers, shape extent comparison, and retrace checks.
 
-use crate::gesture::{Gesture, GestureMatch, for_comparison};
+use crate::gesture::{Gesture, GestureMatch, PROBABILITY_THRESHOLD, PointPattern};
 use crate::point_pattern::{Point2, score_angular_slices, score_angular_slices_budget};
 use crate::template_bank::MatchWorkspace;
+use std::cell::RefCell;
+use std::collections::HashSet;
 
-/// Reusable per-manager capture scratch buffers eliminating hot-loop allocations.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct MatchScratch {
-    pub ws: MatchWorkspace,
-    pub raw_margins: Vec<Vec<f64>>,
-    pub raw_lens: Vec<usize>,
-    pub ord_margins: Vec<Vec<f64>>,
-    pub ord_lens: Vec<usize>,
+    strokes: Vec<MatchWorkspace>,
+    order: Vec<usize>,
 }
 
-impl Default for MatchScratch {
-    fn default() -> Self {
-        Self {
-            ws: MatchWorkspace::new(100),
-            raw_margins: Vec::with_capacity(4),
-            raw_lens: Vec::with_capacity(4),
-            ord_margins: Vec::with_capacity(4),
-            ord_lens: Vec::with_capacity(4),
-        }
-    }
+// A preview borrows the manager immutably and never invokes a caller-provided filter.
+// Keep its temporary buffers separate from captures and from other threads.
+thread_local! {
+    static PREVIEW: RefCell<MatchScratch> = RefCell::new(MatchScratch::default());
 }
 
-fn fill_capture_buffers(
-    strokes: &[Vec<Point2>],
-    ws: &mut MatchWorkspace,
-    margins_out: &mut Vec<Vec<f64>>,
-    lens_out: &mut Vec<usize>,
-) {
-    while margins_out.len() < strokes.len() {
-        margins_out.push(Vec::with_capacity(99));
+pub(crate) fn sort_strokes(strokes: &[Vec<Point2>], indices: &mut [usize]) {
+    for (i, index) in indices.iter_mut().enumerate() {
+        *index = i;
     }
-    lens_out.clear();
-    for (idx, stroke) in strokes.iter().enumerate() {
-        lens_out.push(stroke.len());
-        let src = ws.prepare_margins(stroke);
-        let dst = &mut margins_out[idx];
-        dst.clear();
-        dst.extend_from_slice(src);
-    }
+    // Keep the input order on ties and put missing start points last.
+    indices.sort_by_key(|&i| {
+        strokes[i]
+            .first()
+            .map_or((true, 0, 0), |p| (false, p.x, p.y))
+    });
 }
 
-pub(crate) fn match_at_level_scratch(
-    captured: &[Vec<Point2>],
-    source: &[Gesture],
-    filter: impl Fn(&str) -> bool,
-    level: usize,
-    threshold: f64,
-    order_by_location: bool,
-    scratch: &mut MatchScratch,
-) -> GestureMatch {
-    const SCALE: f64 = 31.830_988_618_379_067;
-    if captured.is_empty() || source.is_empty() {
-        return GestureMatch {
-            gesture_name: None,
-            pending_stage_candidates: Vec::new(),
-            total_score: 0.0,
-        };
+impl MatchScratch {
+    pub(crate) fn prepare(&mut self, captured: &[Vec<Point2>]) {
+        self.order.clear();
+        while self.strokes.len() < captured.len() {
+            self.strokes.push(MatchWorkspace::default());
+        }
+        for (ws, points) in self.strokes.iter_mut().zip(captured) {
+            ws.prepare_margins(points);
+        }
     }
 
-    fill_capture_buffers(
-        captured,
-        &mut scratch.ws,
-        &mut scratch.raw_margins,
-        &mut scratch.raw_lens,
-    );
-    let mut ord_ready = false;
-    let max_delta_budget = (100.0 - threshold).max(0.0) * (100.0 / SCALE);
-
-    let mut pending = Vec::new();
-    let mut best_name: Option<String> = None;
-    let mut best_sum = f64::NEG_INFINITY;
-
-    for gesture in source {
-        if !filter(&gesture.name) {
-            continue;
+    pub(crate) fn score(
+        &mut self,
+        captured: &[Vec<Point2>],
+        pattern: &PointPattern,
+        order_by_location: bool,
+        mode: MatchMode,
+    ) -> Option<f64> {
+        let ordered = captured.len() > 1 && (order_by_location || pattern.order_by_start_position);
+        if ordered && self.order.is_empty() {
+            self.order.resize(captured.len(), 0);
+            sort_strokes(captured, &mut self.order);
         }
-        let Some(pat) = gesture.point_patterns.get(level) else {
-            continue;
+        let template = pattern.cached_data();
+        let threshold = match mode {
+            MatchMode::Capture => PROBABILITY_THRESHOLD,
+            MatchMode::Preview(threshold) => threshold,
+            MatchMode::Evidence => f64::NEG_INFINITY,
         };
-        if pat.points.len() != captured.len() {
-            continue;
-        }
-        let tpl_cached = pat.cached_data(order_by_location);
-        let use_ordered = order_by_location || pat.order_by_start_position;
-
-        if use_ordered && !ord_ready {
-            // Reorder indices on stack without cloning point Vecs unless needed
-            let ordered = for_comparison(captured, true);
-            fill_capture_buffers(
-                &ordered,
-                &mut scratch.ws,
-                &mut scratch.ord_margins,
-                &mut scratch.ord_lens,
-            );
-            ord_ready = true;
-        }
-
-        let (cap_margins, cap_lens): (&[Vec<f64>], &[usize]) = if use_ordered {
-            (&scratch.ord_margins, &scratch.ord_lens)
-        } else {
-            (&scratch.raw_margins, &scratch.raw_lens)
-        };
-
-        let mut all_pass = true;
         let mut sum = 0.0;
-        for (i, t_margins) in tpl_cached.margins.iter().enumerate() {
-            let c_len = cap_lens[i];
-            let t_len = tpl_cached.lens[i];
+        for i in 0..captured.len() {
+            let (c, t) = if ordered {
+                (self.order[i], template.order[i])
+            } else {
+                (i, i)
+            };
+            let c_len = captured[c].len();
+            let t_len = pattern.points[t].len();
             let prob = if t_len == 1 || c_len <= 1 {
                 if c_len == t_len { 100.0 } else { 0.0 }
             } else {
-                let Some(p) =
-                    score_angular_slices_budget(t_margins, &cap_margins[i], 100, max_delta_budget)
-                else {
-                    all_pass = false;
-                    break;
-                };
-                p
+                let angles = self.strokes[c].margins();
+                let reference = &template.margins[t];
+                match mode {
+                    MatchMode::Capture => {
+                        const SCALE: f64 = 31.830_988_618_379_067;
+                        const BUDGET: f64 = (100.0 - PROBABILITY_THRESHOLD) * (100.0 / SCALE);
+                        score_angular_slices_budget(reference, angles, 100, BUDGET)?
+                    }
+                    MatchMode::Preview(_) | MatchMode::Evidence => {
+                        score_angular_slices(reference, angles, 100)
+                    }
+                }
             };
             if prob <= threshold {
-                all_pass = false;
-                break;
+                return None;
             }
             sum += prob;
         }
-        if !all_pass {
-            continue;
-        }
-        if gesture.point_patterns.len() > level + 1 {
-            pending.push(gesture.clone());
-        } else if sum > best_sum {
-            best_sum = sum;
-            best_name = Some(gesture.name.clone());
-        }
+        Some(sum)
     }
+}
 
-    GestureMatch {
-        gesture_name: best_name,
-        pending_stage_candidates: pending,
-        total_score: if best_sum.is_finite() { best_sum } else { 0.0 },
-    }
+#[derive(Clone, Copy)]
+pub(crate) enum MatchMode {
+    Capture,
+    Preview(f64),
+    Evidence,
 }
 
 pub(crate) fn match_at_level(
     captured: &[Vec<Point2>],
-    source: &[&Gesture],
+    source: &[Gesture],
+    filter: impl Fn(&str) -> bool,
     level: usize,
-    threshold: f64,
+    mode: MatchMode,
     order_by_location: bool,
+    scratch: &mut MatchScratch,
 ) -> GestureMatch {
-    if captured.is_empty() || source.is_empty() {
+    if captured.is_empty() {
         return GestureMatch {
             gesture_name: None,
             pending_stage_candidates: Vec::new(),
             total_score: 0.0,
         };
     }
-    let mut scratch = MatchScratch::default();
-    fill_capture_buffers(
-        captured,
-        &mut scratch.ws,
-        &mut scratch.raw_margins,
-        &mut scratch.raw_lens,
-    );
-    let mut ord_ready = false;
+    let mut ready = false;
     let mut pending = Vec::new();
-    let mut best_name: Option<String> = None;
+    let mut best_name = None;
     let mut best_sum = f64::NEG_INFINITY;
 
-    for &gesture in source {
+    for gesture in source {
         let Some(pat) = gesture.point_patterns.get(level) else {
             continue;
         };
-        if pat.points.len() != captured.len() {
+        let intermediate = gesture.point_patterns.len() > level + 1;
+        if pat.points.len() != captured.len()
+            || (intermediate && matches!(mode, MatchMode::Preview(_)))
+            || !filter(&gesture.name)
+        {
             continue;
         }
-        let tpl_cached = pat.cached_data(order_by_location);
-        let use_ordered = order_by_location || pat.order_by_start_position;
-        if use_ordered && !ord_ready {
-            let ordered = for_comparison(captured, true);
-            fill_capture_buffers(
-                &ordered,
-                &mut scratch.ws,
-                &mut scratch.ord_margins,
-                &mut scratch.ord_lens,
-            );
-            ord_ready = true;
+        if !ready {
+            scratch.prepare(captured);
+            ready = true;
         }
-        let (cap_margins, cap_lens): (&[Vec<f64>], &[usize]) = if use_ordered {
-            (&scratch.ord_margins, &scratch.ord_lens)
-        } else {
-            (&scratch.raw_margins, &scratch.raw_lens)
+        let Some(sum) = scratch.score(captured, pat, order_by_location, mode) else {
+            continue;
         };
-        let mut all_pass = true;
-        let mut sum = 0.0;
-        for (i, t_margins) in tpl_cached.margins.iter().enumerate() {
-            let c_len = cap_lens[i];
-            let t_len = tpl_cached.lens[i];
-            let prob = if t_len == 1 || c_len <= 1 {
-                if c_len == t_len { 100.0 } else { 0.0 }
-            } else {
-                score_angular_slices(t_margins, &cap_margins[i], 100)
-            };
-            if prob <= threshold {
-                all_pass = false;
-                break;
-            }
-            sum += prob;
-        }
-        if !all_pass {
-            continue;
-        }
-        if gesture.point_patterns.len() > level + 1 {
+        if intermediate {
             pending.push(gesture.clone());
         } else if sum > best_sum {
             best_sum = sum;
-            best_name = Some(gesture.name.clone());
+            best_name = Some(&gesture.name);
         }
     }
     GestureMatch {
-        gesture_name: best_name,
+        gesture_name: best_name.cloned(),
         pending_stage_candidates: pending,
         total_score: if best_sum.is_finite() { best_sum } else { 0.0 },
     }
 }
 
-pub(crate) fn has_comparable_shape_extents(
+pub(crate) fn preview_at_level(
+    captured: &[Vec<Point2>],
+    source: &[Gesture],
+    preferred: &HashSet<String>,
+    level: usize,
+    threshold: f64,
+    order_by_location: bool,
+) -> Option<String> {
+    let name = PREVIEW.with_borrow_mut(|scratch| {
+        match_at_level(
+            captured,
+            source,
+            |name| preferred.contains(name),
+            level,
+            MatchMode::Preview(threshold),
+            order_by_location,
+            scratch,
+        )
+        .gesture_name
+    })?;
+    let matched = source
+        .iter()
+        .find(|g| g.name.eq_ignore_ascii_case(&name) && preferred.contains(&g.name))?;
+    let pattern = matched.point_patterns.get(level)?;
+    check_stroke_pairs(
+        captured,
+        &pattern.points,
+        order_by_location || pattern.order_by_start_position,
+        has_comparable_shape_extents,
+    )
+    .then_some(name)
+}
+
+/// Compare by reference, also for ordered multi-finger strokes.
+pub(crate) fn check_stroke_pairs(
     captured: &[Vec<Point2>],
     template: &[Vec<Point2>],
+    ordered: bool,
+    check: impl Fn(&[Point2], &[Point2]) -> bool,
 ) -> bool {
     if captured.len() != template.len() {
         return false;
     }
-    for (c, t) in captured.iter().zip(template.iter()) {
-        let cb = axis_balance(c);
-        let tb = axis_balance(t);
-        let larger = cb.max(tb);
-        if larger >= 0.18 && cb.min(tb) / larger < 0.45 {
-            return false;
-        }
-        if has_missing_retrace(axis_retrace(c, true), axis_retrace(t, true))
-            || has_missing_retrace(axis_retrace(c, false), axis_retrace(t, false))
-        {
-            return false;
-        }
+    if !ordered || captured.len() < 2 {
+        return captured.iter().zip(template).all(|(c, t)| check(c, t));
     }
-    true
+    let count = captured.len();
+    let mut small = [0; 16];
+    let mut large;
+    let indices = if count <= 8 {
+        &mut small[..2 * count]
+    } else {
+        large = vec![0; 2 * count];
+        &mut large[..]
+    };
+    let (c_order, t_order) = indices.split_at_mut(count);
+    sort_strokes(captured, c_order);
+    sort_strokes(template, t_order);
+    (0..count).all(|i| check(&captured[c_order[i]], &template[t_order[i]]))
+}
+
+fn has_comparable_shape_extents(c: &[Point2], t: &[Point2]) -> bool {
+    let cb = axis_balance(c);
+    let tb = axis_balance(t);
+    let larger = cb.max(tb);
+    if larger >= 0.18 && cb.min(tb) / larger < 0.45 {
+        return false;
+    }
+    !has_missing_retrace(axis_retrace(c, true), axis_retrace(t, true))
+        && !has_missing_retrace(axis_retrace(c, false), axis_retrace(t, false))
 }
 
 fn axis_balance(points: &[Point2]) -> f64 {

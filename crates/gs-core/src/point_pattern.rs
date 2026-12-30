@@ -279,7 +279,14 @@ pub(crate) fn interpolate_into(points: &[Point2], segments: usize, out: &mut Vec
     let mut idx = 1_usize;
     while idx < points.len() {
         let curr_pt = PointF::from_point(points[idx]);
-        let inc_len = distance(last_pt, curr_pt);
+        // Horizontal and vertical segments need no square root.
+        let inc_len = if last_pt.x == curr_pt.x {
+            (f64::from(curr_pt.y) - f64::from(last_pt.y)).abs()
+        } else if last_pt.y == curr_pt.y {
+            (f64::from(curr_pt.x) - f64::from(last_pt.x)).abs()
+        } else {
+            distance(last_pt, curr_pt)
+        };
         let test_len = curr_len + inc_len;
 
         if test_len < desired_len {

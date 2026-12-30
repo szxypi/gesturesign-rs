@@ -373,6 +373,50 @@ fn adversarial_cache_invalidation_ordering_and_config_sanitization() {
 }
 
 #[test]
+fn ordered_preview_and_capture_refresh_after_editing_only_an_interior_point() {
+    let tap = vec![Point2::new(10, 40)];
+    let stroke = vec![
+        Point2::new(100, 0),
+        Point2::new(200, 220),
+        Point2::new(300, 0),
+    ];
+    let mut gm = GestureManager::new(vec![Gesture {
+        name: "Corner".into(),
+        point_patterns: vec![PointPattern::new(vec![stroke.clone(), tap.clone()], false)],
+    }]);
+    let eligible = HashSet::from([String::from("Corner")]);
+    let mut capture = [tap, stroke];
+    for ordered in [true, false, true] {
+        let expected = ordered.then_some("Corner");
+        assert_eq!(
+            gm.preview_preferred(&capture, &eligible, 68.0, ordered)
+                .as_deref(),
+            expected
+        );
+        let result = gm.match_capture(&capture, None, ordered, true, 0);
+        assert_eq!(result.gesture_name.as_deref(), expected);
+    }
+
+    // Same endpoints and sample count, opposite turn.
+    let mut edited = gm.gestures()[0].clone();
+    edited.point_patterns[0].points[0][1].y = -220;
+    gm.upsert_gesture(edited);
+    assert!(
+        gm.preview_preferred(&capture, &eligible, 68.0, true)
+            .is_none()
+    );
+    capture[1][1].y = -220;
+    assert_eq!(
+        gm.preview_preferred(&capture, &eligible, 68.0, true)
+            .as_deref(),
+        Some("Corner")
+    );
+    let result = gm.match_capture(&capture, None, true, true, 0);
+    assert_eq!(result.gesture_name.as_deref(), Some("Corner"));
+    assert_eq!(result.total_score, 200.0);
+}
+
+#[test]
 fn microsoft_office_compatibility_and_batch_patterns() {
     let mut apps = ApplicationManager::default();
     apps.rules.push(AppRule {

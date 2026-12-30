@@ -2,7 +2,7 @@
 //!
 //! Optimized for multi-monitor, mixed-DPI (100%–400%), high-resolution (4K/8K/Ultrawide),
 //! and high-refresh (60Hz–360Hz+) configurations:
-//! - Pooled DIB backing store (`256px` bucketed capacity) eliminates per-frame GDI allocations.
+//! - A pooled DIB and independently sized viewport reduce allocations and full uploads.
 //! - Retained segments and partial uploads keep redraws local to the tip and hint.
 //! - Cross-monitor stroke bounding + active-monitor taskbar-safe pill clamping prevents dead-zone clipping.
 //! - Dynamic `HFONT` scaling & `DT_CALCRECT` pill sizing adapt smoothly per monitor DPI.
@@ -12,6 +12,9 @@ use gs_core::Point2;
 
 const MAX_SURFACE_W: i32 = 4096;
 const MAX_SURFACE_H: i32 = 2560;
+const TRAIL_PADDING: f32 = 24.0;
+#[cfg(any(windows, test))]
+const MIN_HINT_WIDTH: f32 = 156.0;
 
 /// Portable computed placement of the overlay surface and centered HUD action pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +50,7 @@ pub fn compute_overlay_layout(
     }
 
     let tail = *points.last()?;
-    let pad = (24.0 * mon.dpi_scale).round() as i32;
+    let pad = (TRAIL_PADDING * mon.dpi_scale).round() as i32;
     let mut left = min_x - pad;
     let mut right = max_x + pad;
     let mut top = min_y - pad;
@@ -149,8 +152,8 @@ mod raster;
 
 #[cfg(windows)]
 mod win_impl {
-    use super::raster::{Pen, TrailRaster, Update};
-    use super::{MAX_SURFACE_H, MAX_SURFACE_W, OverlayLayout, Point2, compute_overlay_layout};
+    use super::raster::{Pen, TrailRaster, Update, bitmap_capacity};
+    use super::{MIN_HINT_WIDTH, OverlayLayout, Point2, compute_overlay_layout};
     use crate::display::{
         ensure_thread_per_monitor_dpi, invalidate_display_cache, monitor_metrics_at,
     };
@@ -238,7 +241,7 @@ mod win_impl {
                 && s.visible
             {
                 s.visible = false;
-                s.raster.reset();
+                s.raster.hide();
                 let _ = unsafe { ShowWindow(s.hwnd, SW_HIDE) };
             }
         });
@@ -292,15 +295,13 @@ mod win_impl {
                 layout.height = h;
                 layout.pill_rect = Some((0, 0, w, h));
             }
+            let layout = surface.raster.viewport(layout, &mon, points[0], tail);
             if !ensure_bitmap_capacity(surface, layout.width, layout.height) {
                 surface.raster.reset();
                 return;
             }
 
             let stride = surface.cap_w;
-            let layout = surface
-                .raster
-                .viewport(layout, &mon, tail, stride, surface.cap_h);
             let pixel_len = (stride * surface.cap_h) as usize;
             let buf = unsafe { std::slice::from_raw_parts_mut(surface.bits, pixel_len) };
             let pen = Pen {
@@ -316,7 +317,7 @@ mod win_impl {
             if update.paint_pill
                 && let Some(pill) = layout.pill_rect
             {
-                paint_hint(surface, layout, pill);
+                paint_hint(surface, layout, pill, update.pill_off_trail);
             }
             if !present(surface, layout, update) {
                 surface.raster.reset();
@@ -346,6 +347,7 @@ mod win_impl {
         surface: &mut OverlaySurface,
         layout: OverlayLayout,
         (x, y, w, h): (i32, i32, i32, i32),
+        off_trail: bool,
     ) {
         let stride = surface.cap_w;
         let len = (stride * surface.cap_h) as usize;
@@ -362,7 +364,7 @@ mod win_impl {
             && y >= 0
             && x + w <= layout.width
             && y + h <= layout.height
-            && rows().all(|row| buf[row].iter().all(|&px| px == 0));
+            && (off_trail || rows().all(|row| buf[row].iter().all(|&px| px == 0)));
         if clear && surface.hint.cached_size == Some((w, h)) {
             for (row, src) in rows().zip(surface.hint.pixels.chunks_exact(w as usize)) {
                 buf[row].copy_from_slice(src);
@@ -373,7 +375,7 @@ mod win_impl {
         unsafe {
             let old_font = SelectObject(surface.mem_dc, surface.font.into());
             let _ = SetBkMode(surface.mem_dc, TRANSPARENT);
-            let _ = SetTextColor(surface.mem_dc, COLORREF(0x00F8_FAFC));
+            let _ = SetTextColor(surface.mem_dc, COLORREF(0x00FF_FFFF));
             let mut rc = RECT {
                 left: x + 8,
                 top: y,
@@ -384,7 +386,7 @@ mod win_impl {
                 surface.mem_dc,
                 &mut surface.hint.wide,
                 &mut rc,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
             );
             let _ = SelectObject(surface.mem_dc, old_font);
             let _ = GdiFlush();
@@ -501,8 +503,8 @@ mod win_impl {
             );
             let _ = SelectObject(s.mem_dc, old);
         }
-        let h_pad = (44.0 * dpi).round() as i32;
-        let min_w = (156.0 * dpi).round() as i32;
+        let h_pad = (36.0 * dpi).round() as i32;
+        let min_w = (MIN_HINT_WIDTH * dpi).round() as i32;
         let max_w = (680.0 * dpi).round() as i32;
         let pw = (rc.right - rc.left + h_pad).clamp(min_w, max_w);
         let ph = (36.0 * dpi).round() as i32;
@@ -558,18 +560,12 @@ mod win_impl {
         }
     }
 
-    fn bucket_dim(v: i32, limit: i32) -> i32 {
-        (((v.max(256) + 255) / 256) * 256).min(limit)
-    }
-
     fn ensure_bitmap_capacity(s: &mut OverlaySurface, w: i32, h: i32) -> bool {
-        let fits = !s.bmp.0.is_null() && w <= s.cap_w && h <= s.cap_h;
-        let way_oversized = s.cap_w > w * 2 + 512 || s.cap_h > h * 2 + 512;
-        if fits && !way_oversized {
+        let current = (s.cap_w, s.cap_h);
+        let (cap_w, cap_h) = bitmap_capacity(current, (w, h), s.visible);
+        if !s.bmp.0.is_null() && current == (cap_w, cap_h) {
             return true;
         }
-        let cap_w = bucket_dim(w, MAX_SURFACE_W);
-        let cap_h = bucket_dim(h, MAX_SURFACE_H);
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -619,21 +615,21 @@ mod win_impl {
         pw: i32,
         ph: i32,
     ) {
-        let radius = (ph as f32) * 0.5;
+        let radius = (ph as f32) * 0.25;
         let radius_sq = radius * radius;
         let x1 = (x0 + pw).min(w);
         let y1 = (y0 + ph).min(h);
         for py in y0.max(0)..y1 {
             let row_off = (py * stride) as usize;
             let ly = (py - y0) as f32 + 0.5;
-            let dy = ly - radius;
+            let dy = ly - ly.clamp(radius,ph as f32-radius);
             let dy_sq = dy * dy;
             for px in x0.max(0)..x1 {
                 let lx = (px - x0) as f32 + 0.5;
                 let cx = lx.clamp(radius, (pw as f32) - radius);
                 let dx = lx - cx;
                 if dx * dx + dy_sq <= radius_sq {
-                    buf[row_off + (px as usize)] = 0xDE_0F172A;
+                    buf[row_off + (px as usize)] = 0xF2_27233C;
                 }
             }
         }
@@ -679,7 +675,9 @@ mod tests {
             ..DisplayMetrics::default()
         };
         let mut raster = TrailRaster::default();
-        let mut pixels = vec![0xdeadbeef; 256 * 256];
+        // Deliberately use a wider DIB than the visible viewport.
+        const STRIDE: i32 = 768;
+        let mut pixels = vec![0xdeadbeef; STRIDE as usize * 512];
         let mut uploaded = vec![0; pixels.len()];
         let mut reference = vec![0; pixels.len()];
         let mut points = vec![Point2::new(-110, -80)];
@@ -694,7 +692,7 @@ mod tests {
             height: 200,
             pill_rect: Some((50, 70, 80, 32)),
         };
-        for frame in 0..12 {
+        for frame in 0..13 {
             let mut label_changed = false;
             match frame {
                 0 => points.push(Point2::new(40, 60)),
@@ -707,12 +705,24 @@ mod tests {
                 7 => points[0].y = -20, // A different stroke with the same length.
                 8 => pen.radius = 14.0,
                 9 => layout.origin_x -= 100,
-                10 => pen.argb = 0,
-                _ => raster.reset(),
+                10 => {
+                    raster.hide();
+                    points = vec![Point2::new(-205, -70), Point2::new(-60, 40)];
+                    layout.pill_rect = Some((34, 65, 96, 32));
+                }
+                11 => {
+                    raster.hide();
+                    layout.pill_rect = None;
+                    pen.argb = 0;
+                }
+                _ => {
+                    raster.reset();
+                    pixels.fill(0xdeadbeef);
+                }
             }
-            let view = raster.viewport(layout, &mon, *points.last().unwrap(), 256, 256);
-            let update = raster.paint(&mut pixels, 256, view, &points, pen, label_changed);
-            TrailRaster::default().paint(&mut reference, 256, view, &points, pen, true);
+            let view = raster.viewport(layout, &mon, points[0], *points.last().unwrap());
+            let update = raster.paint(&mut pixels, STRIDE, view, &points, pen, label_changed);
+            TrailRaster::default().paint(&mut reference, STRIDE, view, &points, pen, true);
             if let Some((x, y, w, h)) = view.pill_rect {
                 // Simulate a label crossing the stroke without requiring GDI.
                 let color = if label_changed {
@@ -721,7 +731,7 @@ mod tests {
                     0xff0000ff
                 };
                 for row in y..y + h {
-                    let start = (row * 256 + x) as usize;
+                    let start = (row * STRIDE + x) as usize;
                     let span = start..start + w as usize;
                     reference[span.clone()].fill(color);
                     if update.paint_pill {
@@ -730,18 +740,73 @@ mod tests {
                 }
             }
             let dirty = update.dirty;
+            if frame == 0 {
+                assert!(!update.pill_off_trail);
+            }
             if frame == 1 {
                 assert!(!update.full && !update.paint_pill && dirty.left > 0);
             }
-            if frame == 11 {
+            if frame >= 10 {
                 assert!(update.full);
             }
+            assert!(pixels == reference, "stale bitmap pixels on frame {frame}");
+            if update.full {
+                // A full upload replaces the window, including a change in size.
+                assert_eq!((dirty.left, dirty.top), (0, 0));
+                assert_eq!((dirty.right, dirty.bottom), (view.width, view.height));
+                uploaded.fill(0);
+            }
             for row in dirty.top..dirty.bottom {
-                let span = (row * 256 + dirty.left) as usize..(row * 256 + dirty.right) as usize;
+                let span =
+                    (row * STRIDE + dirty.left) as usize..(row * STRIDE + dirty.right) as usize;
                 uploaded[span.clone()].copy_from_slice(&pixels[span]);
             }
             assert!(uploaded == reference, "mismatched pixels on frame {frame}");
         }
+    }
+
+    #[test]
+    fn short_swipe_keeps_one_viewport_when_the_hint_appears() {
+        use super::raster::{Pen, TrailRaster, bitmap_capacity};
+
+        let mon = DisplayMetrics {
+            dpi_scale: 1.25,
+            dpi_scale_pct: 125,
+            virtual_rect: (-2560, 0, 0, 1440),
+            work_rect: (-2560, 0, 0, 1380),
+            ..DisplayMetrics::default()
+        };
+        let mut raster = TrailRaster::default();
+        let mut points = vec![Point2::new(-2300, 188)];
+        let mut pixels = vec![0; 1024 * 512];
+        let pen = Pen {
+            argb: 0xdd00bfff,
+            radius: 5.625,
+        };
+        for i in 1..=24 {
+            points.push(Point2::new(-2300 + i * 15, 188));
+            let hint = (i >= 3).then_some((195, 45));
+            let layout = compute_overlay_layout(&points, &mon, hint).unwrap();
+            let view = raster.viewport(layout, &mon, points[0], points[i as usize]);
+            let position = |l: OverlayLayout| {
+                l.pill_rect
+                    .map(|(x, y, w, h)| (l.origin_x + x, l.origin_y + y, w, h))
+            };
+            assert_eq!(position(view), position(layout));
+            let update = raster.paint(&mut pixels, 1024, view, &points, pen, i == 3);
+            assert_eq!(update.full, i == 1, "sample {i}");
+            if update.paint_pill {
+                assert!(update.pill_off_trail);
+            }
+        }
+
+        let small = (512, 256);
+        let normal = (1536, 1024);
+        let large = (MAX_SURFACE_W, MAX_SURFACE_H);
+        assert_eq!(bitmap_capacity(normal, small, false), normal);
+        assert_eq!(bitmap_capacity(small, large, true), large);
+        assert_eq!(bitmap_capacity(large, small, true), large);
+        assert_eq!(bitmap_capacity(large, small, false), small);
     }
 
     #[test]

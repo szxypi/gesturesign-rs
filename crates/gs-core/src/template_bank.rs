@@ -31,6 +31,10 @@ impl MatchWorkspace {
         }
     }
 
+    pub(crate) fn margins(&self) -> &[f64] {
+        &self.margins
+    }
+
     /// Populates `self.margins` from `points` without heap allocations when capacity suffices.
     pub fn prepare_margins(&mut self, points: &[Point2]) -> &[f64] {
         self.interpolated.clear();
@@ -39,8 +43,20 @@ impl MatchWorkspace {
             return &self.margins;
         }
         interpolate_into(points, self.precision, &mut self.interpolated);
+        // Consecutive resampled steps often have identical deltas. Reuse the
+        // angle only for bit-identical vectors, including the sign of zero.
+        let mut previous = None;
+        let mut angle = 0.0;
         for pair in self.interpolated.windows(2) {
-            self.margins.push(angular_gradient(pair[0], pair[1]));
+            let delta = (
+                (pair[1].x - pair[0].x).to_bits(),
+                (pair[1].y - pair[0].y).to_bits(),
+            );
+            if previous != Some(delta) {
+                angle = angular_gradient(pair[0], pair[1]);
+                previous = Some(delta);
+            }
+            self.margins.push(angle);
         }
         &self.margins
     }

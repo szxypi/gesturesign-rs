@@ -227,7 +227,10 @@ pub fn parse_process_list(raw: &str) -> Vec<String> {
 }
 
 fn push_unique_ci(out: &mut Vec<String>, item: String) {
-    if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&item)) {
+    if !out
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&item))
+    {
         out.push(item);
     }
 }
@@ -257,7 +260,10 @@ fn rule_covers_exe(rule: &AppRule, exe: &str) -> bool {
 
 /// Returns `(present_count, enabled_count)` for a preset software group.
 #[must_use]
-pub fn preset_group_stats(apps: &ApplicationManager, preset: &SoftwarePresetGroup) -> (usize, usize) {
+pub fn preset_group_stats(
+    apps: &ApplicationManager,
+    preset: &SoftwarePresetGroup,
+) -> (usize, usize) {
     let mut present = 0_usize;
     let mut enabled = 0_usize;
     for &(_, exe) in preset.processes {
@@ -313,7 +319,11 @@ pub fn add_ignored_batch(
 }
 
 /// Parses raw process text and batch-adds missing `Ignored` executable rules.
-pub fn add_ignored_from_input(apps: &mut ApplicationManager, group: &str, raw_input: &str) -> usize {
+pub fn add_ignored_from_input(
+    apps: &mut ApplicationManager,
+    group: &str,
+    raw_input: &str,
+) -> usize {
     let parsed = parse_process_list(raw_input);
     let owned: Vec<(String, String)> = parsed
         .into_iter()
@@ -348,10 +358,26 @@ pub fn set_ignored_enabled(apps: &mut ApplicationManager, group: &str, enabled: 
     updated
 }
 
-/// Removes all paused (`is_enabled == false`) `Ignored` rules and returns the removed count.
-pub fn remove_paused_ignored(apps: &mut ApplicationManager) -> usize {
-    let before = apps.rules.len();
-    apps.rules
-        .retain(|r| !(r.kind == AppTargetKind::Ignored && !r.is_enabled));
-    before.saturating_sub(apps.rules.len())
+/// Remove one ignored rule or all paused ignored rules. The selected app follows its row.
+pub fn remove_ignored(
+    apps: &mut ApplicationManager,
+    selected: &mut usize,
+    index: Option<usize>,
+) -> usize {
+    let mut removed = 0;
+    let mut row = 0;
+    let current = *selected;
+    apps.rules.retain(|r| {
+        let remove =
+            r.kind == AppTargetKind::Ignored && index.map_or(!r.is_enabled, |idx| idx == row);
+        if remove {
+            removed += 1;
+            if row < current {
+                *selected -= 1;
+            }
+        }
+        row += 1;
+        !remove
+    });
+    removed
 }

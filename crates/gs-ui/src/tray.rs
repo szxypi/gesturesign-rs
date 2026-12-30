@@ -203,17 +203,17 @@ mod win_impl {
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Option<WindowsTrayState> {
         let menu = Menu::new();
-        let open_item = MenuItem::with_id(MENU_ID_OPEN, "打开 GestureSign 主界面", true, None);
+        let open_item = MenuItem::with_id(MENU_ID_OPEN, "打开 GestureSign RS", true, None);
         let toggle_item =
             CheckMenuItem::with_id(MENU_ID_TOGGLE, "启用手势识别", true, enabled, None);
-        let pie_item = MenuItem::with_id(MENU_ID_PIE, "快捷轮盘菜单", true, None);
+        let pie_item = MenuItem::with_id(MENU_ID_PIE, "打开快捷轮盘", true, None);
         let recover_item = MenuItem::with_id(MENU_ID_RECOVER, "重置输入捕获", true, None);
-        let quit_item = MenuItem::with_id(MENU_ID_QUIT, "退出程序", true, None);
+        let quit_item = MenuItem::with_id(MENU_ID_QUIT, "退出 GestureSign RS", true, None);
 
         let menu_ok = menu.append(&open_item).is_ok()
-            && menu.append(&toggle_item).is_ok()
             && menu.append(&pie_item).is_ok()
             && menu.append(&PredefinedMenuItem::separator()).is_ok()
+            && menu.append(&toggle_item).is_ok()
             && menu.append(&recover_item).is_ok()
             && menu.append(&PredefinedMenuItem::separator()).is_ok()
             && menu.append(&quit_item).is_ok();
@@ -253,11 +253,15 @@ mod win_impl {
         if !HANDLERS_REGISTERED.swap(true, Ordering::AcqRel) {
             TrayIconEvent::set_event_handler(Some(|ev: TrayIconEvent| {
                 // The native context menu takes foreground focus on right-button release.
-                if matches!(ev, TrayIconEvent::Click {
-                    button: MouseButton::Right,
-                    button_state: MouseButtonState::Down,
-                    ..
-                }) && let Some(st) = TRAY_DISPATCH.lock().as_mut() {
+                if matches!(
+                    ev,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Right,
+                        button_state: MouseButtonState::Down,
+                        ..
+                    }
+                ) && let Some(st) = TRAY_DISPATCH.lock().as_mut()
+                {
                     st.pie_target = gs_win32::pie::PieTarget::capture();
                 }
                 if matches!(
@@ -301,23 +305,41 @@ mod win_impl {
 
     fn generate_tray_rgba() -> Vec<u8> {
         let mut buf = vec![0_u8; 32 * 32 * 4];
-        for y in 0..32_i32 {
-            for x in 0..32_i32 {
-                let dx = (x - 16) as f32;
-                let dy = (y - 16) as f32;
-                let d = (dx * dx + dy * dy).sqrt();
-                let idx = ((y * 32 + x) * 4) as usize;
-                if (9.0..=14.0).contains(&d) {
-                    buf[idx] = 0;
-                    buf[idx + 1] = 102;
-                    buf[idx + 2] = 184;
-                    buf[idx + 3] = 255;
-                } else if d < 5.0 {
-                    buf[idx] = 248;
-                    buf[idx + 1] = 250;
-                    buf[idx + 2] = 252;
-                    buf[idx + 3] = 255;
+        // Average subpixels so the rounded corners and the stroke survive 16 px tray scaling.
+        const PATH: [(f32, f32); 4] = [(5.5, 23.), (11., 9.), (19., 21.), (25., 8.)];
+        for (idx, pixel) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let mut coverage = 0;
+            let mut ink = 0;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let x = (idx % 32) as f32 + (sx as f32 + 0.5) / 4.;
+                    let y = (idx / 32) as f32 + (sy as f32 + 0.5) / 4.;
+                    let corners = ((x - 16.).abs() - 9.).max(0.).powi(2)
+                        + ((y - 16.).abs() - 9.).max(0.).powi(2);
+                    if corners > 36. {
+                        continue;
+                    }
+                    coverage += 1;
+                    if (x - 25.).powi(2) + (y - 8.).powi(2) <= 8.
+                        || PATH.windows(2).any(|pair| {
+                            let (a, b) = pair[0];
+                            let (u, v) = (pair[1].0 - a, pair[1].1 - b);
+                            let t = (((x - a) * u + (y - b) * v) / (u * u + v * v)).clamp(0., 1.);
+                            (x - a - u * t).powi(2) + (y - b - v * t).powi(2) <= 2.8
+                        })
+                    {
+                        ink += 1;
+                    }
                 }
+            }
+            if coverage > 0 {
+                let blend = |base: i32| (base + (255 - base) * ink / coverage) as u8;
+                pixel.copy_from_slice(&[
+                    blend(89),
+                    blend(69),
+                    blend(181),
+                    ((255 * coverage + 8) / 16) as u8,
+                ]);
             }
         }
         buf
@@ -330,17 +352,35 @@ mod tests {
 
     #[test]
     fn tray_menu_command_mapping_and_open_debounce() {
-        assert_eq!(parse_tray_menu_command("gs-open"), Some(TrayCommand::OpenSettings));
-        assert_eq!(parse_tray_menu_command("gs-toggle"), Some(TrayCommand::ToggleRecognition));
-        assert!(matches!(parse_tray_menu_command("gs-pie"), Some(TrayCommand::ShowPieMenu(_))));
-        assert_eq!(parse_tray_menu_command("gs-recover"), Some(TrayCommand::RecoverInput));
+        assert_eq!(
+            parse_tray_menu_command("gs-open"),
+            Some(TrayCommand::OpenSettings)
+        );
+        assert_eq!(
+            parse_tray_menu_command("gs-toggle"),
+            Some(TrayCommand::ToggleRecognition)
+        );
+        assert!(matches!(
+            parse_tray_menu_command("gs-pie"),
+            Some(TrayCommand::ShowPieMenu(_))
+        ));
+        assert_eq!(
+            parse_tray_menu_command("gs-recover"),
+            Some(TrayCommand::RecoverInput)
+        );
         assert_eq!(parse_tray_menu_command("gs-quit"), Some(TrayCommand::Quit));
         assert_eq!(parse_tray_menu_command("unknown"), None);
 
         let base = Instant::now();
         let mut last = None;
         assert!(should_emit_tray_open(&mut last, base));
-        assert!(!should_emit_tray_open(&mut last, base + Duration::from_millis(120)));
-        assert!(should_emit_tray_open(&mut last, base + Duration::from_millis(400)));
+        assert!(!should_emit_tray_open(
+            &mut last,
+            base + Duration::from_millis(120)
+        ));
+        assert!(should_emit_tray_open(
+            &mut last,
+            base + Duration::from_millis(400)
+        ));
     }
 }

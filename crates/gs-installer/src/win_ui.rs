@@ -106,12 +106,15 @@ mod native_gpui {
     use super::{InstallerState, InstallerStep, WizardOptions};
     use crate::win_shell::{launch_installed_app, schedule_self_delete};
     use gpui::{
-        AnyElement, App, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, PathPromptOptions,
-        Render, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
-        div, prelude::*, px, rgb, size,
+        Animation, AnimationExt, App, Bounds, Context, Entity, FocusHandle, Focusable,
+        KeyDownEvent, PathPromptOptions, Render, TitlebarOptions, Window,
+        WindowBackgroundAppearance, WindowBounds, WindowOptions, canvas, div, point, prelude::*,
+        px, rgb, size,
     };
+    use gs_widgets::{FieldStyle, ScrollArea, TextField, focus_target, reveal_focus};
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::time::Duration;
 
     type InstallFn =
         Arc<dyn Fn(WizardOptions) -> Result<(PathBuf, PathBuf, bool), String> + Send + Sync>;
@@ -120,20 +123,13 @@ mod native_gpui {
     pub fn open_install_window(
         default_dir: PathBuf,
         on_install: impl Fn(WizardOptions) -> Result<(PathBuf, PathBuf, bool), String>
-            + Send
-            + Sync
-            + 'static,
+        + Send
+        + Sync
+        + 'static,
     ) {
         let state = InstallerState::new_install(default_dir);
         let title = concat!("GestureSign RS ", env!("CARGO_PKG_VERSION"), " 安装向导");
-        launch_gpui_window(
-            title,
-            580.0,
-            470.0,
-            state,
-            Some(Arc::new(on_install)),
-            None,
-        );
+        launch_gpui_window(title, 580.0, 500.0, state, Some(Arc::new(on_install)), None);
     }
 
     pub fn open_uninstall_window(
@@ -142,12 +138,19 @@ mod native_gpui {
     ) {
         let state = InstallerState::new_uninstall(install_dir);
         let title = concat!("GestureSign RS ", env!("CARGO_PKG_VERSION"), " 卸载");
-        launch_gpui_window(title, 500.0, 270.0, state, None, Some(Arc::new(on_uninstall)));
+        launch_gpui_window(
+            title,
+            540.0,
+            340.0,
+            state,
+            None,
+            Some(Arc::new(on_uninstall)),
+        );
     }
 
     pub fn open_error_window(title: &str, message: &str) {
         let state = InstallerState::new_error(title, message);
-        launch_gpui_window(title, 480.0, 240.0, state, None, None);
+        launch_gpui_window(title, 520.0, 300.0, state, None, None);
     }
 
     fn launch_gpui_window(
@@ -172,6 +175,7 @@ mod native_gpui {
             let opening = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(440.), px(260.))),
                     window_background: WindowBackgroundAppearance::Opaque,
                     focus: true,
                     titlebar: Some(TitlebarOptions {
@@ -180,28 +184,34 @@ mod native_gpui {
                     }),
                     ..Default::default()
                 },
-                move |_, cx| {
+                move |window, cx| {
+                    let focus_handle = cx.focus_handle();
+                    focus_handle.focus(window, cx);
                     cx.new(|cx| InstallerView {
                         state: st,
                         on_install: inst_cb,
                         on_uninstall: uninst_cb,
-                        focus_handle: cx.focus_handle(),
+                        focus_handle,
+                        path: TextField::new(cx, false, |view: &mut InstallerView, value, cx| {
+                            view.state.install_dir = value;
+                            view.state.inline_error = None;
+                            cx.notify();
+                        }),
+                        body_scroll: ScrollArea::default(),
                     })
                 },
             );
-            cx.spawn(async move |cx| {
-                match opening.await {
-                    Ok(handle) => {
-                        cx.update(|cx| {
-                            cx.activate(true);
-                            let _ = handle.update(cx, |_, window, _| {
-                                window.activate_window();
-                            });
+            cx.spawn(async move |cx| match opening.await {
+                Ok(handle) => {
+                    cx.update(|cx| {
+                        cx.activate(true);
+                        let _ = handle.update(cx, |_, window, _| {
+                            window.activate_window();
                         });
-                    }
-                    Err(_) => {
-                        cx.update(|cx| cx.quit());
-                    }
+                    });
+                }
+                Err(_) => {
+                    cx.update(|cx| cx.quit());
                 }
             })
             .detach();
@@ -213,10 +223,12 @@ mod native_gpui {
         on_install: Option<InstallFn>,
         on_uninstall: Option<UninstallFn>,
         focus_handle: FocusHandle,
+        path: Entity<TextField>,
+        body_scroll: ScrollArea,
     }
 
     impl InstallerView {
-        fn trigger_install(&mut self, cx: &mut Context<Self>) {
+        fn trigger_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
             if matches!(
                 self.state.step,
                 InstallerStep::Installing | InstallerStep::Uninstalling
@@ -228,7 +240,8 @@ mod native_gpui {
             };
             let opts = self.state.options();
             self.state.inline_error = None;
-            self.state.editing_path = false;
+            self.focus_handle.focus(window, cx);
+            self.body_scroll.reset();
             self.state.step = InstallerStep::Installing;
             cx.notify();
 
@@ -237,30 +250,33 @@ mod native_gpui {
                     .background_executor()
                     .spawn(async move { cb(opts) })
                     .await;
-                let _ = weak.update(cx, |view, cx| match res {
-                    Ok((dir, exe_path, launched)) => {
-                        if launched {
-                            cx.quit();
-                            return;
+                let _ = weak.update(cx, |view, cx| {
+                    view.body_scroll.reset();
+                    match res {
+                        Ok((dir, exe_path, launched)) => {
+                            if launched {
+                                cx.quit();
+                                return;
+                            }
+                            view.state.inline_error = None;
+                            view.state.step = InstallerStep::InstallDone {
+                                installed_dir: dir,
+                                exe_path,
+                            };
+                            cx.notify();
                         }
-                        view.state.inline_error = None;
-                        view.state.step = InstallerStep::InstallDone {
-                            installed_dir: dir,
-                            exe_path,
-                        };
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        view.state.step = InstallerStep::InstallWizard;
-                        view.state.inline_error = Some(err);
-                        cx.notify();
+                        Err(err) => {
+                            view.state.step = InstallerStep::InstallWizard;
+                            view.state.inline_error = Some(err);
+                            cx.notify();
+                        }
                     }
                 });
             })
             .detach();
         }
 
-        fn trigger_uninstall(&mut self, cx: &mut Context<Self>) {
+        fn trigger_uninstall(&mut self, window: &mut Window, cx: &mut Context<Self>) {
             if matches!(
                 self.state.step,
                 InstallerStep::Installing | InstallerStep::Uninstalling
@@ -272,24 +288,29 @@ mod native_gpui {
             };
             let dir = PathBuf::from(&self.state.install_dir);
             self.state.inline_error = None;
+            self.focus_handle.focus(window, cx);
+            self.body_scroll.reset();
             self.state.step = InstallerStep::Uninstalling;
             cx.notify();
 
             cx.spawn(async move |weak, cx| {
                 let res = cx.background_executor().spawn(async move { cb() }).await;
-                let _ = weak.update(cx, |view, cx| match res {
-                    Ok(self_delete) => {
-                        view.state.inline_error = None;
-                        view.state.step = InstallerStep::UninstallDone {
-                            self_delete,
-                            install_dir: dir,
-                        };
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        view.state.step = InstallerStep::UninstallConfirm;
-                        view.state.inline_error = Some(err);
-                        cx.notify();
+                let _ = weak.update(cx, |view, cx| {
+                    view.body_scroll.reset();
+                    match res {
+                        Ok(self_delete) => {
+                            view.state.inline_error = None;
+                            view.state.step = InstallerStep::UninstallDone {
+                                self_delete,
+                                install_dir: dir,
+                            };
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            view.state.step = InstallerStep::UninstallConfirm;
+                            view.state.inline_error = Some(err);
+                            cx.notify();
+                        }
                     }
                 });
             })
@@ -299,56 +320,51 @@ mod native_gpui {
         fn handle_key_down(
             &mut self,
             ev: &KeyDownEvent,
-            _window: &mut Window,
+            window: &mut Window,
             cx: &mut Context<Self>,
         ) {
-            if matches!(
-                self.state.step,
-                InstallerStep::Installing | InstallerStep::Uninstalling
-            ) {
+            if self.path.read(cx).is_composing() {
                 return;
             }
-            if ev.keystroke.key == "escape" {
-                cx.quit();
-                return;
-            }
-            if !self.state.editing_path {
-                if ev.keystroke.key == "enter"
-                    && matches!(self.state.step, InstallerStep::InstallWizard)
+            let stroke = &ev.keystroke;
+            match stroke.key.as_str() {
+                "pageup" | "pagedown" => {
+                    let scroll = &self.body_scroll.handle;
+                    let direction = if stroke.key == "pageup" { 1. } else { -1. };
+                    let y = scroll.offset().y + scroll.bounds().size.height * 0.9 * direction;
+                    scroll.set_offset(point(px(0.), y.clamp(-scroll.max_offset().y, px(0.))));
+                }
+                _ if matches!(
+                    self.state.step,
+                    InstallerStep::Installing | InstallerStep::Uninstalling
+                ) =>
                 {
-                    self.trigger_install(cx);
+                    return;
                 }
-                return;
-            }
-            if ev.keystroke.key == "backspace" {
-                self.state.install_dir.pop();
-                cx.notify();
-                return;
-            }
-            if ev.keystroke.key == "enter" {
-                self.state.editing_path = false;
-                cx.notify();
-                return;
-            }
-            if (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform)
-                && ev.keystroke.key.eq_ignore_ascii_case("v")
-                && let Some(item) = cx.read_from_clipboard()
-                && let Some(text) = item.text()
-            {
-                let first_line = text.lines().next().unwrap_or("").trim();
-                if !first_line.is_empty() {
-                    self.state.install_dir.push_str(first_line);
-                    cx.notify();
+                "tab" => {
+                    if stroke.modifiers.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                    reveal_focus(window, cx);
                 }
-                return;
+                "escape" | "enter" if self.path.read(cx).focus_handle(cx).is_focused(window) => {
+                    self.focus_handle.focus(window, cx);
+                }
+                "escape" => cx.quit(),
+                "enter"
+                    if !ev.is_held
+                        && self.focus_handle.is_focused(window)
+                        && matches!(self.state.step, InstallerStep::InstallWizard) =>
+                {
+                    self.trigger_install(window, cx)
+                }
+                _ => return,
             }
-            if let Some(ch) = &ev.keystroke.key_char
-                && !ev.keystroke.modifiers.control
-                && !ev.keystroke.modifiers.alt
-            {
-                self.state.install_dir.push_str(ch);
-                cx.notify();
-            }
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
         }
     }
 
@@ -358,599 +374,536 @@ mod native_gpui {
         }
     }
 
+    const INK: u32 = 0x29253f;
+    const MUTED: u32 = 0x605e73;
+    const ACCENT: u32 = 0x5945b5;
+    const BORDER: u32 = 0xdbdae6;
+    const DANGER: u32 = 0xae3044;
+
+    fn button(
+        id: &'static str,
+        label: &'static str,
+        fill: Option<u32>,
+    ) -> gpui::Stateful<gpui::Div> {
+        focus_target(id)
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .flex_shrink_0()
+            .focus_visible(|s| s.border_2().border_color(rgb(INK)))
+            .h(px(38.))
+            .px(px(20.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(fill.unwrap_or(BORDER)))
+            .bg(rgb(fill.unwrap_or(0xffffff)))
+            .text_color(rgb(if fill.is_some() { 0xffffff } else { INK }))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.85).border_color(rgb(ACCENT)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(label)
+    }
+
+    fn checkbox_row(
+        id: &'static str,
+        label: &'static str,
+        checked: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        focus_target(id)
+            .role(gpui::Role::Switch)
+            .aria_label(label)
+            .flex_shrink_0()
+            .aria_toggled(if checked {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
+            .focus_visible(|s| s.border_color(rgb(ACCENT)))
+            .flex()
+            .items_center()
+            .justify_between()
+            .py(px(8.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(0xffffff))
+            .hover(|s| s.bg(rgb(0xf5f5fa)))
+            .cursor_pointer()
+            .child(label)
+            .child(
+                div()
+                    .w(px(38.))
+                    .h(px(22.))
+                    .rounded_full()
+                    .bg(rgb(if checked { ACCENT } else { MUTED }))
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(3.))
+                            .left(px(if checked { 19. } else { 3. }))
+                            .size(px(16.))
+                            .rounded_full()
+                            .bg(gpui::white()),
+                    ),
+            )
+    }
+
+    fn progress() -> impl IntoElement {
+        div()
+            .id("progress-bar")
+            .h(px(4.))
+            .w_full()
+            .flex_shrink_0()
+            .role(gpui::Role::ProgressIndicator)
+            .aria_label("正在处理")
+            .rounded(px(2.))
+            .bg(rgb(0xece8ff))
+            .relative()
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .w(gpui::relative(0.32))
+                    .h_full()
+                    .bg(rgb(ACCENT))
+                    .rounded(px(2.))
+                    .with_animation(
+                        "install-progress",
+                        Animation::new(Duration::from_millis(1700))
+                            .repeat()
+                            .with_max_fps(30.),
+                        |el, t| {
+                            el.left(gpui::relative(
+                                0.34 * (1. - (t * std::f32::consts::TAU).cos()),
+                            ))
+                        },
+                    ),
+            )
+    }
+
+    fn completed_mark() -> impl IntoElement {
+        div()
+            .size(px(40.))
+            .rounded_full()
+            .bg(rgb(0xe0f5ec))
+            .flex_shrink_0()
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    |b, _, w, _| {
+                        let mut mark = gpui::PathBuilder::stroke(px(2.5));
+                        mark.move_to(b.origin + point(px(10.), px(20.)));
+                        mark.line_to(b.origin + point(px(17.), px(27.)));
+                        mark.line_to(b.origin + point(px(30.), px(13.)));
+                        if let Ok(path) = mark.build() {
+                            w.paint_path(path, rgb(0x126d54));
+                        }
+                    },
+                )
+                .size_full(),
+            )
+    }
+
     impl Render for InstallerView {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let ver = env!("CARGO_PKG_VERSION");
-            let root_bg = rgb(0xF4F6F9);
-            let card_bg = rgb(0xFFFFFF);
-            let border = rgb(0xDFE5EE);
-            let muted_bg = rgb(0xF8FAFC);
-            let text = rgb(0x1A1F24);
-            let muted = rgb(0x5F6976);
-            let accent = rgb(0x0067C0);
-            let accent_hover = rgb(0x005A9E);
-            let danger = rgb(0xC42B1C);
-            let danger_hover = rgb(0xA42215);
-
-            let card_body: AnyElement = match &self.state.step {
-                InstallerStep::InstallWizard => {
-                    let editing = self.state.editing_path;
-                    let dir_display = self.state.install_dir.clone();
-                    let desktop = self.state.desktop_shortcut;
-                    let menu = self.state.start_menu_shortcut;
-                    let launch = self.state.launch_after;
-                    let err_msg = self.state.inline_error.clone();
-
-                    let mut col = div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(14.0))
-                                .child(
-                                    div()
-                                        .w(px(44.0))
-                                        .h(px(44.0))
-                                        .rounded(px(10.0))
-                                        .bg(accent)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_color(rgb(0xFFFFFF))
-                                        .text_size(px(22.0))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .child("G"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(20.0))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(text)
-                                                .child(format!("GestureSign RS {ver}")),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(14.0))
-                                                .text_color(muted)
-                                                .child("Windows 全局鼠标/触屏/触控板手势引擎 (Safe Rust + GPUI)"),
-                                        ),
-                                ),
-                        )
-                        .child(div().h(px(1.0)).bg(rgb(0xE5E9F0)))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .text_size(px(14.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(text)
-                                        .child("安装目录:"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .id("txt-install-dir")
-                                                .flex_1()
-                                                .h(px(36.0))
-                                                .px(px(10.0))
-                                                .rounded(px(6.0))
-                                                .bg(rgb(0xFFFFFF))
-                                                .border_1()
-                                                .border_color(if editing { accent } else { rgb(0xC8D1DC) })
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .overflow_hidden()
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.state.editing_path = true;
-                                                    this.focus_handle.focus(window, cx);
-                                                    cx.notify();
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(14.0))
-                                                        .text_color(text)
-                                                        .child(dir_display),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("btn-browse")
-                                                .h(px(36.0))
-                                                .px(px(14.0))
-                                                .rounded(px(6.0))
-                                                .bg(rgb(0xF6F8FA))
-                                                .border_1()
-                                                .border_color(rgb(0xC8D1DC))
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(rgb(0xEAEFF5)))
-                                                .flex()
-                                                .items_center()
-                                                .text_size(px(14.0))
-                                                .text_color(text)
-                                                .on_click(cx.listener(|_this, _, _, cx| {
-                                                    let rx = cx.prompt_for_paths(PathPromptOptions {
-                                                        files: false,
-                                                        directories: true,
-                                                        multiple: false,
-                                                        prompt: Some("选择 GestureSign RS 安装目录".into()),
-                                                    });
-                                                    cx.spawn(async move |weak, cx| {
-                                                        if let Ok(Ok(Some(paths))) = rx.await
-                                                            && let Some(first) = paths.into_iter().next()
-                                                        {
-                                                            let _ = weak.update(cx, |view, cx| {
-                                                                view.state.install_dir =
-                                                                    first.to_string_lossy().into_owned();
-                                                                view.state.inline_error = None;
-                                                                cx.notify();
-                                                            });
-                                                        }
-                                                    })
-                                                    .detach();
-                                                }))
-                                                .child("浏览..."),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(14.0))
-                                        .text_color(muted)
-                                        .child("单用户绿色安装（无需管理员权限），手势配置保留在 %USERPROFILE%\\.GestureSignV2。"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .p(px(12.0))
-                                .rounded(px(8.0))
-                                .bg(muted_bg)
-                                .border_1()
-                                .border_color(rgb(0xE6ECF2))
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .child(checkbox_row("cb-desktop", "创建桌面快捷方式", desktop).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.state.desktop_shortcut = !this.state.desktop_shortcut;
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(checkbox_row("cb-menu", "创建开始菜单快捷方式", menu).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.state.start_menu_shortcut =
-                                            !this.state.start_menu_shortcut;
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(checkbox_row(
-                                    "cb-launch",
-                                    "安装完成后立即启动 GestureSign RS",
-                                    launch,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.launch_after = !this.state.launch_after;
-                                    cx.notify();
-                                }))),
-                        );
-
-                    if let Some(err) = err_msg {
-                        col = col.child(
-                            div()
-                                .p(px(10.0))
-                                .rounded(px(6.0))
-                                .bg(rgb(0xFDECEA))
-                                .border_1()
-                                .border_color(danger)
-                                .text_size(px(14.0))
-                                .text_color(danger)
-                                .child(err),
-                        );
+            let compact = f32::from(window.viewport_size().height) < 396.;
+            let tiny = f32::from(window.viewport_size().height) < 330.;
+            let editing = matches!(self.state.step, InstallerStep::InstallWizard)
+                && self.path.read(cx).focus_handle(cx).is_focused(window);
+            if self.state.editing_path != editing {
+                self.path.update(cx, |field, _| {
+                    if editing {
+                        field.begin(self.state.install_dir.clone());
+                    } else {
+                        field.blur();
                     }
-
-                    col.child(
+                });
+                self.state.editing_path = editing;
+            }
+            let busy = matches!(
+                self.state.step,
+                InstallerStep::Installing | InstallerStep::Uninstalling
+            );
+            let done = matches!(
+                self.state.step,
+                InstallerStep::InstallDone { .. } | InstallerStep::UninstallDone { .. }
+            );
+            let status = busy || done;
+            let install = matches!(
+                self.state.step,
+                InstallerStep::Installing | InstallerStep::InstallDone { .. }
+            );
+            let (title, subtitle) = match &self.state.step {
+                InstallerStep::InstallWizard => {
+                    ("安装 GestureSign RS", "仅为当前用户安装，无需管理员权限。")
+                }
+                InstallerStep::Installing => ("正在安装", "正在写入程序文件和快捷方式，请稍候。"),
+                InstallerStep::InstallDone { .. } => {
+                    ("安装完成", "可以启动 GestureSign RS，查看默认手势和动作。")
+                }
+                InstallerStep::UninstallConfirm => (
+                    "卸载 GestureSign RS？",
+                    "将移除程序和快捷方式，保留个人手势与动作配置。",
+                ),
+                InstallerStep::Uninstalling => {
+                    ("正在卸载", "正在停止后台进程并清理安装文件，请稍候。")
+                }
+                InstallerStep::UninstallDone { .. } => {
+                    ("卸载完成", "已移除程序。个人手势与动作配置已保留。")
+                }
+                InstallerStep::FatalError { title, .. } => (title.as_str(), ""),
+            };
+            let gutter = if tiny { 20. } else { 28. };
+            let mut body = self
+                .body_scroll
+                .pane("wizard-body")
+                .size_full()
+                .px(px(gutter))
+                .py(px(if compact { 12. } else { 20. }))
+                .flex()
+                .flex_col()
+                .gap(px(if tiny { 8. } else { 12. }));
+            if let Some(error) = &self.state.inline_error {
+                body = body.child(
+                    div()
+                        .id("inline-error")
+                        .role(gpui::Role::Alert)
+                        .flex_shrink_0()
+                        .text_color(rgb(DANGER))
+                        .child(error.clone()),
+                );
+            }
+            if status {
+                body = body
+                    .child(div().flex_1().min_h(px(0.)))
+                    .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_end()
-                            .gap(px(10.0))
+                            .gap(px(12.))
+                            .flex_shrink_0()
+                            .when(done, |el| el.child(completed_mark()))
                             .child(
                                 div()
-                                    .id("btn-install")
-                                    .h(px(36.0))
-                                    .px(px(18.0))
-                                    .rounded(px(6.0))
-                                    .bg(accent)
-                                    .hover(|s| s.bg(accent_hover))
-                                    .cursor_pointer()
+                                    .flex_1()
+                                    .min_w(px(0.))
                                     .flex()
-                                    .items_center()
-                                    .text_size(px(14.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xFFFFFF))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_install(cx);
-                                    }))
-                                    .child("立即安装"),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-cancel")
-                                    .h(px(36.0))
-                                    .px(px(16.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(0xF6F8FA))
-                                    .border_1()
-                                    .border_color(rgb(0xC8D1DC))
-                                    .hover(|s| s.bg(rgb(0xEAEFF5)))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(14.0))
-                                    .text_color(text)
-                                    .on_click(cx.listener(|_, _, _, cx| cx.quit()))
-                                    .child("取消"),
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(22.))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .child(title.to_owned()),
+                                    )
+                                    .child(div().text_color(rgb(MUTED)).child(subtitle)),
                             ),
                     )
-                    .into_any_element()
+                    .when(busy, |el| el.child(progress()))
+                    .when(!tiny, |el| {
+                        el.child(
+                            div()
+                                .mt(px(8.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(if install {
+                                    "安装目录"
+                                } else if busy {
+                                    "卸载目录"
+                                } else {
+                                    "默认配置目录"
+                                }),
+                        )
+                    });
+            }
+            let mut footer = div()
+                .flex_shrink_0()
+                .border_t_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(0xf5f5fa))
+                .px(px(28.))
+                .py(px(if compact { 10. } else { 16. }))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(12.));
+            let close = button("btn-close", "关闭", Some(ACCENT))
+                .on_click(cx.listener(|_, _, _, cx| cx.quit()));
+            let cancel =
+                button("btn-cancel", "取消", None).on_click(cx.listener(|_, _, _, cx| cx.quit()));
+            let path = |value: String| {
+                div()
+                    .flex_shrink_0()
+                    .p(px(if tiny { 8. } else { 12. }))
+                    .bg(rgb(0xf5f5fa))
+                    .rounded(px(8.))
+                    .child(value)
+            };
+            let mut show_footer = true;
+            match &self.state.step {
+                InstallerStep::InstallWizard => {
+                    let dir = &self.state.install_dir;
+                    body = body
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("安装目录"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    TextField::input(
+                                        &self.path,
+                                        "txt-install-dir",
+                                        "安装目录",
+                                        dir,
+                                        rgb(ACCENT),
+                                        cx,
+                                    )
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .min_h(px(38.))
+                                    .py(px(8.))
+                                    .px(px(12.))
+                                    .border_1()
+                                    .border_color(rgb(if editing { ACCENT } else { BORDER }))
+                                    .rounded(px(7.))
+                                    .overflow_hidden()
+                                    .child(TextField::content(
+                                        &self.path,
+                                        dir,
+                                        "输入文件夹路径",
+                                        editing,
+                                        FieldStyle {
+                                            height: 14.,
+                                            text: rgb(INK),
+                                            accent: rgb(ACCENT),
+                                            selection: rgb(0xece8ff),
+                                        },
+                                    )),
+                                )
+                                .child(button("btn-browse", "浏览", None).on_click(cx.listener(
+                                    |_this, _, _, cx| {
+                                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                                            files: false,
+                                            directories: true,
+                                            multiple: false,
+                                            prompt: Some("选择 GestureSign RS 安装目录".into()),
+                                        });
+                                        cx.spawn(async move |weak, cx| {
+                                            if let Ok(Ok(Some(paths))) = rx.await
+                                                && let Some(first) = paths.into_iter().next()
+                                            {
+                                                let _ = weak.update(cx, |view, cx| {
+                                                    view.state.install_dir =
+                                                        first.to_string_lossy().into_owned();
+                                                    view.state.inline_error = None;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                    },
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(rgb(MUTED))
+                                .text_size(px(13.))
+                                .child(r"默认配置目录为 %USERPROFILE%\.GestureSignV2"),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .border_t_1()
+                                .border_color(rgb(BORDER))
+                                .pt(px(8.))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    checkbox_row(
+                                        "cb-desktop",
+                                        "创建桌面快捷方式",
+                                        self.state.desktop_shortcut,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.state.desktop_shortcut =
+                                                !this.state.desktop_shortcut;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    checkbox_row(
+                                        "cb-menu",
+                                        "添加到开始菜单",
+                                        self.state.start_menu_shortcut,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.state.start_menu_shortcut =
+                                                !this.state.start_menu_shortcut;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    checkbox_row(
+                                        "cb-launch",
+                                        "安装完成后启动",
+                                        self.state.launch_after,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.state.launch_after = !this.state.launch_after;
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        );
+                    footer = footer.child(cancel).child(
+                        button("btn-install", "立即安装", Some(ACCENT)).on_click(
+                            cx.listener(|this, _, window, cx| this.trigger_install(window, cx)),
+                        ),
+                    );
                 }
-                InstallerStep::Installing => div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .child(
-                        div()
-                            .text_size(px(20.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(text)
-                            .child(format!("正在安装 GestureSign RS {ver}…")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(14.0))
-                            .text_color(muted)
-                            .child("正在释放程序文件、配置快捷方式并注册卸载信息，请稍候。"),
-                    )
-                    .child(
-                        div()
-                            .h(px(6.0))
-                            .w_full()
-                            .rounded(px(3.0))
-                            .bg(rgb(0xE5E9F0))
-                            .child(div().h_full().w(px(220.0)).rounded(px(3.0)).bg(accent)),
-                    )
-                    .into_any_element(),
+                InstallerStep::Installing | InstallerStep::Uninstalling => {
+                    body = body.child(path(self.state.install_dir.clone()));
+                    show_footer = false;
+                }
                 InstallerStep::InstallDone {
                     installed_dir,
                     exe_path,
                 } => {
-                    let dir_text = installed_dir.display().to_string();
+                    body = body.child(path(installed_dir.display().to_string()));
                     let launch_path = exe_path.clone();
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.0))
+                    footer = footer
                         .child(
-                            div()
-                                .text_size(px(20.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(text)
-                                .child(format!("GestureSign RS {ver} 安装完成")),
+                            button("btn-finish-done", "完成", None)
+                                .on_click(cx.listener(|_, _, _, cx| cx.quit())),
                         )
                         .child(
-                            div()
-                                .text_size(px(14.0))
-                                .text_color(muted)
-                                .child(format!("已成功安装到:\n{dir_text}")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .id("btn-launch-done")
-                                        .h(px(36.0))
-                                        .px(px(18.0))
-                                        .rounded(px(6.0))
-                                        .bg(accent)
-                                        .hover(|s| s.bg(accent_hover))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(14.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xFFFFFF))
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            let _ = launch_installed_app(&launch_path);
-                                            cx.quit();
-                                        }))
-                                        .child("立即启动"),
-                                )
-                                .child(
-                                    div()
-                                        .id("btn-finish-done")
-                                        .h(px(36.0))
-                                        .px(px(16.0))
-                                        .rounded(px(6.0))
-                                        .bg(rgb(0xF6F8FA))
-                                        .border_1()
-                                        .border_color(rgb(0xC8D1DC))
-                                        .hover(|s| s.bg(rgb(0xEAEFF5)))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(14.0))
-                                        .text_color(text)
-                                        .on_click(cx.listener(|_, _, _, cx| cx.quit()))
-                                        .child("完成"),
-                                ),
-                        )
-                        .into_any_element()
+                            button("btn-launch-done", "立即启动", Some(ACCENT)).on_click(
+                                cx.listener(move |_, _, _, cx| {
+                                    let _ = launch_installed_app(&launch_path);
+                                    cx.quit();
+                                }),
+                            ),
+                        );
                 }
                 InstallerStep::UninstallConfirm => {
-                    let dir_text = self.state.install_dir.clone();
-                    let err_msg = self.state.inline_error.clone();
-                    let mut col = div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.0))
-                        .child(
-                            div()
-                                .text_size(px(19.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(text)
-                                .child(format!("确定要卸载 GestureSign RS {ver} 吗？")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(14.0))
-                                .text_color(muted)
-                                .child(format!(
-                                    "安装目录: {dir_text}\n%USERPROFILE%\\.GestureSignV2 中的个人手势与动作配置将保留。"
-                                )),
-                        );
-                    if let Some(err) = err_msg {
-                        col = col.child(
-                            div()
-                                .p(px(10.0))
-                                .rounded(px(6.0))
-                                .bg(rgb(0xFDECEA))
-                                .border_1()
-                                .border_color(danger)
-                                .text_size(px(14.0))
-                                .text_color(danger)
-                                .child(err),
-                        );
-                    }
-                    col.child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .id("btn-confirm-uninst")
-                                    .h(px(36.0))
-                                    .px(px(18.0))
-                                    .rounded(px(6.0))
-                                    .bg(danger)
-                                    .hover(|s| s.bg(danger_hover))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(14.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xFFFFFF))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_uninstall(cx);
-                                    }))
-                                    .child("确认卸载"),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-cancel-uninst")
-                                    .h(px(36.0))
-                                    .px(px(16.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(0xF6F8FA))
-                                    .border_1()
-                                    .border_color(rgb(0xC8D1DC))
-                                    .hover(|s| s.bg(rgb(0xEAEFF5)))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(14.0))
-                                    .text_color(text)
-                                    .on_click(cx.listener(|_, _, _, cx| cx.quit()))
-                                    .child("取消"),
-                            ),
-                    )
-                    .into_any_element()
+                    body = body.child(path(self.state.install_dir.clone()));
+                    footer = footer.child(cancel).child(
+                        button("btn-confirm-uninst", "确认卸载", Some(DANGER)).on_click(
+                            cx.listener(|this, _, window, cx| this.trigger_uninstall(window, cx)),
+                        ),
+                    );
                 }
-                InstallerStep::Uninstalling => div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .child(
-                        div()
-                            .text_size(px(19.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(text)
-                            .child(format!("正在卸载 GestureSign RS {ver}…")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(14.0))
-                            .text_color(muted)
-                            .child("正在停止后台进程并清理快捷方式与安装文件，请稍候。"),
-                    )
-                    .into_any_element(),
                 InstallerStep::UninstallDone {
                     self_delete,
                     install_dir,
                 } => {
-                    let do_self_del = *self_delete;
                     let dir = install_dir.clone();
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.0))
-                        .child(
-                            div()
-                                .text_size(px(19.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(text)
-                                .child(format!("GestureSign RS {ver} 卸载完成")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(14.0))
-                                .text_color(muted)
-                                .child("GestureSign RS 已从计算机中移除，%USERPROFILE%\\.GestureSignV2 中的个人手势与动作配置已保留。"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .child(
-                                    div()
-                                        .id("btn-close-uninst")
-                                        .h(px(36.0))
-                                        .px(px(18.0))
-                                        .rounded(px(6.0))
-                                        .bg(accent)
-                                        .hover(|s| s.bg(accent_hover))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(14.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xFFFFFF))
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            if do_self_del {
-                                                schedule_self_delete(&dir);
-                                            }
-                                            cx.quit();
-                                        }))
-                                        .child("关闭"),
-                                ),
-                        )
-                        .into_any_element()
+                    let remove = *self_delete;
+                    body = body.child(path(r"%USERPROFILE%\.GestureSignV2".into()));
+                    footer =
+                        footer.child(button("btn-close-uninst", "关闭", Some(ACCENT)).on_click(
+                            cx.listener(move |_, _, _, cx| {
+                                if remove {
+                                    schedule_self_delete(&dir);
+                                }
+                                cx.quit();
+                            }),
+                        ));
                 }
-                InstallerStep::FatalError { title, message } => div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .child(
+                InstallerStep::FatalError { message, .. } => {
+                    body = body.child(
                         div()
-                            .text_size(px(19.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(danger)
-                            .child(title.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(14.0))
-                            .text_color(text)
+                            .id("fatal-error")
+                            .role(gpui::Role::Alert)
+                            .flex_shrink_0()
+                            .text_color(rgb(DANGER))
                             .child(message.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .child(
-                                div()
-                                    .id("btn-close-err")
-                                    .h(px(36.0))
-                                    .px(px(18.0))
-                                    .rounded(px(6.0))
-                                    .bg(accent)
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(14.0))
-                                    .text_color(rgb(0xFFFFFF))
-                                    .on_click(cx.listener(|_, _, _, cx| cx.quit()))
-                                    .child("关闭"),
-                            ),
-                    )
-                    .into_any_element(),
-            };
-
-            let _ = window;
+                    );
+                    footer = footer.child(close);
+                }
+            }
+            if status {
+                body = body.child(div().flex_1().min_h(px(0.)));
+            }
             div()
                 .track_focus(&self.focus_handle)
                 .on_key_down(cx.listener(Self::handle_key_down))
+                .font_family("Microsoft YaHei UI")
+                .text_size(px(14.))
+                .text_color(rgb(INK))
                 .size_full()
-                .p(px(16.0))
-                .bg(root_bg)
+                .flex()
+                .flex_col()
+                .bg(gpui::white())
                 .child(
                     div()
-                        .size_full()
-                        .p(px(22.0))
-                        .rounded(px(10.0))
-                        .bg(card_bg)
-                        .border_1()
-                        .border_color(border)
-                        .child(card_body),
+                        .flex_shrink_0()
+                        .px(px(28.))
+                        .py(px(if compact { 12. } else { 20. }))
+                        .bg(rgb(INK))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .text_size(px(if status { 18. } else { 22. }))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(gpui::white())
+                                        .child(if status {
+                                            "GestureSign RS".to_owned()
+                                        } else {
+                                            title.to_owned()
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(0xddd6ff))
+                                        .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                                ),
+                        )
+                        .when(!status && !subtitle.is_empty(), |el| {
+                            el.child(div().text_color(rgb(0xe4dff7)).child(subtitle))
+                        }),
                 )
+                .child(
+                    div().relative().flex_1().min_h(px(0.)).child(body).child(
+                        self.body_scroll
+                            .bar("wizard-scrollbar", rgb(MUTED), rgb(ACCENT)),
+                    ),
+                )
+                .when(show_footer, |el| el.child(footer))
         }
-    }
-
-    fn checkbox_row(id: &'static str, label: &'static str, checked: bool) -> gpui::Stateful<gpui::Div> {
-        let accent = rgb(0x0067C0);
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .cursor_pointer()
-            .child(
-                div()
-                    .w(px(18.0))
-                    .h(px(18.0))
-                    .rounded(px(4.0))
-                    .bg(if checked { accent } else { rgb(0xFFFFFF) })
-                    .border_1()
-                    .border_color(if checked { accent } else { rgb(0x98A2B3) })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(14.0))
-                    .text_color(rgb(0xFFFFFF))
-                    .child(if checked { "✓" } else { "" }),
-            )
-            .child(
-                div()
-                    .text_size(px(14.0))
-                    .text_color(rgb(0x1A1F24))
-                    .child(label),
-            )
     }
 }
 
 pub fn run_install_ui(
     default_dir: PathBuf,
     on_install: impl Fn(WizardOptions) -> Result<(PathBuf, PathBuf, bool), String>
-        + Send
-        + Sync
-        + 'static,
+    + Send
+    + Sync
+    + 'static,
 ) {
     #[cfg(windows)]
     native_gpui::open_install_window(default_dir, on_install);

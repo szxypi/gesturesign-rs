@@ -7,13 +7,13 @@ use gs_core::{
     TouchPadTipTapRecognizer, WindowContext, XorShift64,
 };
 use gs_daemon::DaemonState;
+use gs_daemon::service::MousePreview;
 use gs_i18n::Translator;
 use gs_plugins::{
     CommandContext, HotKeySettings, MouseActionSettings, PlatformActuator, PluginKind,
     RunCommandSettings, VolumeMethod,
 };
 use std::hint::black_box;
-use std::path::Path;
 use std::time::Instant;
 
 struct NoopActuator;
@@ -87,10 +87,88 @@ fn make_intent_samples() -> Vec<IntentSample> {
     out
 }
 
+fn time_calls(n: usize, mut run: impl FnMut(usize) -> bool) -> (f64, usize) {
+    let started = Instant::now();
+    let hits = (0..n).filter(|&i| run(i)).count();
+    (started.elapsed().as_secs_f64() * 1e6 / n as f64, hits)
+}
+
+// Preview growing mouse strokes against the combined mouse/touch library.
+// Keep setup and sample generation outside the measured loops.
+fn bench_mouse(touch: &GestureManager, jitter: bool) {
+    let mut gestures =
+        GestureManager::from_json_str(include_str!("../../../assets/defaults/MouseGestures.gest"))
+            .expect("load mouse gestures");
+    let apps = ApplicationManager::from_json_str(include_str!(
+        "../../../assets/defaults/MouseActions.gsa"
+    ))
+    .expect("load mouse actions");
+    let mut strokes: Vec<_> = gestures
+        .gestures()
+        .iter()
+        .map(|g| g.point_patterns[0].points.clone())
+        .collect();
+    if jitter {
+        let mut rng = XorShift64::new(19_488_790);
+        for point in strokes.iter_mut().flatten().flatten() {
+            point.x += 1200 + rng.next_range(-3, 4);
+            point.y += 600 + rng.next_range(-3, 4);
+        }
+    }
+    let frames: Vec<_> = strokes
+        .iter()
+        .flat_map(|s| (2..=s[0].len()).map(|n| [s[0][..n].to_vec()]))
+        .collect();
+    for g in touch.gestures() {
+        gestures.upsert_gesture(g.clone());
+    }
+    let win = WindowContext {
+        executable: "chrome.exe".into(),
+        class_name: "Chrome_WidgetWin_1".into(),
+        title: "GestureSign - Chrome".into(),
+        is_fullscreen: false,
+    };
+    let preview = MousePreview::new(&apps, &win);
+    let mut daemon = DaemonState::new(AppConfig::default(), gestures, apps);
+    for ordered in [false, true] {
+        daemon.config.is_order_by_location = ordered;
+        let mut preview_frame = |i: usize| {
+            let hint = preview.recognize(
+                &mut daemon.gestures,
+                black_box(&frames[i % frames.len()]),
+                &daemon.config,
+                daemon.capture.mode,
+            );
+            black_box(hint).is_some()
+        };
+        time_calls(frames.len(), &mut preview_frame);
+        let (preview_us, hints) = time_calls(25 * frames.len(), preview_frame);
+        let mut release = |i: usize| {
+            let result = daemon.process_completed_strokes(
+                black_box(&strokes[i % strokes.len()]),
+                &win,
+                None,
+                i as u64 * 1000,
+                &NoopActuator,
+            );
+            black_box(result).execution.is_some()
+        };
+        time_calls(strokes.len(), &mut release);
+        let (release_us, executed) = time_calls(5_000, release);
+        println!(
+            "9_mouse ordered={ordered} jitter={jitter} preview_us={preview_us:.3} release_us={release_us:.3} hints={hints}/{} executed={executed}/5000",
+            25 * frames.len()
+        );
+    }
+}
+
 fn main() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let gm_base = GestureManager::load_from_file(&root.join("assets/defaults/Gestures.gest")).expect("load gestures");
-    let mut am = ApplicationManager::load_from_file(&root.join("assets/defaults/Actions.gsa")).expect("load actions");
+    let gm_base =
+        GestureManager::from_json_str(include_str!("../../../assets/defaults/Gestures.gest"))
+            .expect("load gestures");
+    let mut am =
+        ApplicationManager::from_json_str(include_str!("../../../assets/defaults/Actions.gsa"))
+            .expect("load actions");
     am.rules.push(AppRule {
         kind: AppTargetKind::User,
         name: "RegexBrowser".into(),
@@ -274,4 +352,6 @@ fn main() {
     println!("6_pie_layout_10k_ms={ms6:.3} acc={acc6:.1}");
     println!("7a_i18n_init_500_ms={ms7_init:.3} 7b_lookup_200k_ms={ms7_lookup:.3} acc={acc7}");
     println!("8_daemon_e2e_1k_ms={ms8:.3} acc={acc8}");
+    bench_mouse(&daemon.gestures, false);
+    bench_mouse(&daemon.gestures, true);
 }

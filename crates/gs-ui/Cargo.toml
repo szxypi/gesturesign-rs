@@ -11,6 +11,7 @@ gs-i18n.workspace = true
 gs-plugins.workspace = true
 gs-win32.workspace = true
 gs-daemon.workspace = true
+gs-widgets.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 serde.workspace = true
