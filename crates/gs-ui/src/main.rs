@@ -19,15 +19,17 @@ use gpui::{
 use gs_core::TipTapContact;
 use gs_daemon::{CaptureMode, service::MousePreview};
 use gs_win32::{
-    IpcCommand, RawInputEvent, Win32Actuator, ensure_process_dpi_aware, hide_trail_overlay,
-    monitor_metrics_at, monotonic_ms, replay_mouse_click, reset_mouse_hook_state,
-    scale_logical_px, start_input_hooks_notified, start_ipc_server, stop_input_hooks,
-    update_trail_overlay, window_context_at_point,
+    IpcCommand, RawInputEvent, SingleInstance, Win32Actuator, acquire_single_instance,
+    ensure_process_dpi_aware, forward_to_running_instance, hide_trail_overlay,
+    monitor_metrics_at, monotonic_ms, replay_mouse_click, reset_mouse_hook_state, scale_logical_px,
+    start_input_hooks_notified, start_ipc_server, stop_input_hooks, update_trail_overlay,
+    window_context_at_point,
 };
 use shell::GestureSignShell;
 use state::UiState;
 use gs_win32::pie::PieTarget;
 use std::sync::Arc;
+use std::time::Duration;
 use tray::{SystemTrayHandle, TrayCommand};
 use wakeup::EventSignal;
 
@@ -470,6 +472,10 @@ fn handle_ipc_command(
     if matches!(cmd, IpcCommand::Exit) {
         return true;
     }
+    if matches!(cmd, IpcCommand::OpenSettings) {
+        open_or_activate_main_window(cx, shell_entity);
+        return false;
+    }
     let updated_rec = shell_entity.update(cx, |shell, cx| {
         match cmd {
             IpcCommand::LoadConfiguration
@@ -551,6 +557,16 @@ fn handle_tray_command(
 }
 
 fn main() {
+    let _single_instance_guard = match acquire_single_instance() {
+        SingleInstance::Primary(guard) => guard,
+        SingleInstance::AlreadyRunning => {
+            // Hand off activation to the running instance. Exit before creating hooks, the IPC
+            // pipe server, or a tray icon.
+            let _ = forward_to_running_instance(&IpcCommand::OpenSettings, Duration::from_secs(5));
+            return;
+        }
+    };
+
     ensure_process_dpi_aware();
     let state = UiState::load();
     let rec_enabled = state.config.recognition_enabled;

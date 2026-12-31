@@ -15,6 +15,8 @@ const MENU_ID_RECOVER: &str = "gs-recover";
 const MENU_ID_QUIT: &str = "gs-quit";
 #[cfg(windows)]
 const TRAY_ICON_ID: &str = "gesturesign-rs-tray";
+#[cfg(windows)]
+const TRAY_ICON_GUID: u128 = 0x8d4f2c61_5b7e_4a93_b1d8_3f6a9c0e2d47;
 
 /// Commands emitted from the system tray menu into the GPUI UI/daemon loop.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -76,7 +78,8 @@ mod win_state {
     }
 
     pub(super) struct WindowsTrayState {
-        pub tray: tray_icon::TrayIcon,
+        // Kept alive for its Drop, which removes the notification icon via NIM_DELETE.
+        pub _tray: tray_icon::TrayIcon,
         pub toggle_item: tray_icon::menu::CheckMenuItem,
     }
 
@@ -164,7 +167,6 @@ impl SystemTrayHandle {
         {
             use std::sync::atomic::Ordering;
             if let Some(state) = self.inner.lock().take() {
-                let _ = state.tray.set_visible(false);
                 drop(state);
             }
             if self.owns_active_slot.swap(false, Ordering::AcqRel) {
@@ -187,8 +189,8 @@ impl Drop for SystemTrayHandle {
 mod win_impl {
     use super::win_state::{HANDLERS_REGISTERED, TRAY_DISPATCH, TrayDispatch, WindowsTrayState};
     use super::{
-        MENU_ID_OPEN, MENU_ID_PIE, MENU_ID_QUIT, MENU_ID_RECOVER, MENU_ID_TOGGLE, TRAY_ICON_ID,
-        TrayCommand, parse_tray_menu_command, should_emit_tray_open,
+        MENU_ID_OPEN, MENU_ID_PIE, MENU_ID_QUIT, MENU_ID_RECOVER, MENU_ID_TOGGLE, TRAY_ICON_GUID,
+        TRAY_ICON_ID, TrayCommand, parse_tray_menu_command, should_emit_tray_open,
     };
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -293,6 +295,7 @@ mod win_impl {
 
         let tray = TrayIconBuilder::new()
             .with_id(TRAY_ICON_ID)
+            .with_guid(TRAY_ICON_GUID)
             .with_menu(Box::new(menu))
             .with_tooltip("GestureSign RS — 鼠标手势控制")
             .with_icon(icon)
@@ -300,7 +303,7 @@ mod win_impl {
             .build()
             .ok()?;
 
-        Some(WindowsTrayState { tray, toggle_item })
+        Some(WindowsTrayState { _tray: tray, toggle_item })
     }
 
     fn generate_tray_rgba() -> Vec<u8> {

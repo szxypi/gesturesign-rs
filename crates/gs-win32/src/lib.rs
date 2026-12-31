@@ -12,6 +12,7 @@ pub mod actuator;
 mod actuator_win;
 pub mod display;
 pub mod input;
+pub mod instance;
 pub mod ipc;
 pub mod mouse_hook;
 pub mod pie;
@@ -28,7 +29,12 @@ pub use input::{
     RawInputEvent, replay_mouse_click, reset_mouse_hook_state, set_mouse_hook_runtime,
     start_input_hooks, start_input_hooks_notified, stop_input_hooks,
 };
-pub use ipc::{IpcCommand, send_ipc_command, start_ipc_server};
+pub use instance::{
+    SingleInstance, SingleInstanceGuard, acquire_single_instance, forward_to_running_instance,
+};
+pub use ipc::{
+    IPC_PIPE_PATH, IpcCommand, send_ipc_command, send_ipc_command_with_timeout, start_ipc_server,
+};
 pub use mouse_hook::MouseHookConfig;
 pub use trail_overlay::{hide_trail_overlay, update_trail_overlay};
 pub use window::{
